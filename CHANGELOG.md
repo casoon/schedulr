@@ -13,6 +13,8 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 - **Goals:** `ParticipantCostGoal` prices the participants activities choose from a candidate
   requirement (`SchedulingProblem::with_participant_cost_goal`), see the goals guide.
+- **Goals:** `LoadLimitGoal` puts a soft cap on one entity's total load over the horizon
+  (`SchedulingProblem::with_load_limit_goal`).
 
 ### Changed
 

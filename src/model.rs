@@ -1552,6 +1552,19 @@ pub struct ParticipantCostGoal {
     pub default_cost: i64,
 }
 
+/// A soft cap on how much one entity carries over the whole horizon — "no more than the agreed
+/// hours". Every unit of occupied time (times demand) over `limit` costs `weight`, counting fixed
+/// activities and the ones the entity is chosen for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadLimitGoal {
+    /// Stable category shown in [`Solution::score_components`].
+    pub category: String,
+    pub level: ScoreLevel,
+    pub weight: i64,
+    pub entity: EntityRef,
+    pub limit: i64,
+}
+
 /// Resource changes of one entity inside each bucket: every two consecutive activities in
 /// different resources cost `change_weight` — "fewer room changes for a teacher". When the two
 /// resources lie at different `locations` and less than `travel_gap` units separate the
@@ -1927,6 +1940,8 @@ pub struct SchedulingProblem {
     pub resource_cost_goals: Vec<ResourceCostGoal>,
     /// Costs for which participants a set of activities chooses.
     pub participant_cost_goals: Vec<ParticipantCostGoal>,
+    /// Soft caps on one entity's total load.
+    pub load_limit_goals: Vec<LoadLimitGoal>,
     /// Costs for resource changes and travel between locations of one entity.
     pub room_change_goals: Vec<RoomChangeGoal>,
     /// Groups whose activities must select the same participant (plan 33.1).
@@ -1970,6 +1985,7 @@ impl SchedulingProblem {
             activity_goals: Vec::new(),
             resource_cost_goals: Vec::new(),
             participant_cost_goals: Vec::new(),
+            load_limit_goals: Vec::new(),
             room_change_goals: Vec::new(),
             participant_choice_groups: Vec::new(),
             soft_goals: Vec::new(),
@@ -2164,6 +2180,12 @@ impl SchedulingProblem {
     /// Adds a cost for which participants a set of activities chooses.
     pub fn with_participant_cost_goal(mut self, goal: ParticipantCostGoal) -> Self {
         self.participant_cost_goals.push(goal);
+        self
+    }
+
+    /// Adds a soft cap on one entity's total load.
+    pub fn with_load_limit_goal(mut self, goal: LoadLimitGoal) -> Self {
+        self.load_limit_goals.push(goal);
         self
     }
 

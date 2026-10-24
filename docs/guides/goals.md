@@ -162,6 +162,23 @@ let problem = problem.with_participant_cost_goal(ParticipantCostGoal {
 });
 ```
 
+`LoadLimitGoal` caps how much one entity carries over the whole horizon: every unit of
+occupied time (times demand) over `limit` costs `weight`, counting fixed activities and the ones
+the entity is chosen for. Start times do not matter. Together with a participant cost that
+expresses "the cheaper candidate, but not beyond the agreed hours".
+
+```rust
+use schedulr::{EntityRef, LoadLimitGoal, ParticipantId, ScoreLevel};
+
+let problem = problem.with_load_limit_goal(LoadLimitGoal {
+    category: "agreed hours".to_string(),
+    level: ScoreLevel::Strong,
+    weight: 3,
+    entity: EntityRef::Participant(ParticipantId(3)),
+    limit: 25,
+});
+```
+
 ## Presence and free time of several entities
 
 These three goals have no constructor; build them as struct literals with the fields below plus

@@ -810,6 +810,57 @@ impl<K: Copy + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync> Objective
     }
 }
 
+/// The total load of one entity over the whole horizon (timbra plan 70): every unit over `limit`
+/// costs `weight`. Start times do not matter, only which tasks the entity has.
+#[derive(Debug)]
+pub(crate) struct LoadLimitObjective {
+    tasks: Vec<BucketedTask>,
+    limit: i64,
+    weight: i64,
+    scope: Vec<VariableId>,
+}
+
+impl LoadLimitObjective {
+    pub(crate) fn new(tasks: Vec<BucketedTask>, limit: i64, weight: i64) -> Self {
+        let mut scope: Vec<VariableId> = tasks.iter().filter_map(|task| task.presence).collect();
+        scope.sort_unstable();
+        scope.dedup();
+        Self {
+            tasks,
+            limit,
+            weight,
+            scope,
+        }
+    }
+}
+
+impl Objective for LoadLimitObjective {
+    fn name(&self) -> &str {
+        "LoadLimit"
+    }
+
+    fn scope(&self) -> &[VariableId] {
+        &self.scope
+    }
+
+    fn evaluate(&self, assignment: &HashMap<VariableId, i64>) -> i64 {
+        let load: i64 = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.presence
+                    .is_none_or(|presence| assignment.get(&presence) == Some(&1))
+            })
+            .map(|task| task.duration.saturating_mul(task.demand))
+            .sum();
+        penalty(self.weight, (load - self.limit).max(0))
+    }
+
+    fn optimistic_bound(&self, _domains: &HashMap<VariableId, Domain>) -> i64 {
+        bound(self.weight)
+    }
+}
+
 /// A task of a holder with its room choice.
 #[derive(Debug, Clone)]
 pub(crate) struct RoomTask {

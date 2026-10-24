@@ -1,8 +1,10 @@
-//! Participant costs (timbra plan/70): what choosing a candidate participant costs.
+//! Participant costs and load limits (timbra plan/70): what choosing a candidate participant
+//! costs, and what carrying too much costs.
 
 use schedulr::{
-    Activity, ActivityId, Participant, ParticipantCostGoal, ParticipantId, ParticipantRequirement,
-    SchedulingProblem, ScoreLevel, Solution, TimeWindow, compile,
+    Activity, ActivityId, EntityRef, LoadLimitGoal, Participant, ParticipantCostGoal,
+    ParticipantId, ParticipantRequirement, SchedulingProblem, ScoreLevel, Solution, TimeWindow,
+    compile,
 };
 
 const A: ParticipantId = ParticipantId(1);
@@ -96,4 +98,37 @@ fn fixed_participants_cost_nothing() {
         )),
     );
     assert_eq!(solution.score.medium, 0);
+}
+
+/// A load limit: A may carry one unit. A is cheaper for both activities, so without the limit A
+/// takes both; with it, the second goes to B — the limit outweighs B's cost.
+#[test]
+fn a_load_limit_moves_work_to_someone_else() {
+    let problem = || {
+        SchedulingProblem::new(
+            vec![],
+            people(),
+            vec![
+                either(1, TimeWindow::new(0, 2)),
+                either(2, TimeWindow::new(0, 2)),
+            ],
+        )
+        .with_participant_conflict_policy(schedulr::ParticipantConflictPolicy::Blocking)
+        .with_participant_cost_goal(goal(&[1, 2], vec![(A, 0)], 1))
+    };
+    let unlimited = solve(problem());
+    assert_eq!(participants_of(&unlimited, 1), vec![A]);
+    assert_eq!(participants_of(&unlimited, 2), vec![A]);
+
+    let limited = solve(problem().with_load_limit_goal(LoadLimitGoal {
+        category: "load".to_string(),
+        level: ScoreLevel::Medium,
+        weight: 10,
+        entity: EntityRef::Participant(A),
+        limit: 1,
+    }));
+    let mut chosen = vec![participants_of(&limited, 1), participants_of(&limited, 2)];
+    chosen.sort();
+    assert_eq!(chosen, vec![vec![A], vec![B]]);
+    assert_eq!(limited.score.medium, -3);
 }

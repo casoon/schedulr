@@ -20,7 +20,7 @@ pub use model::{
     ActivityRelation, ActivityRelationConstraint, Assignment, BreakTemplate, BucketLoadPattern,
     BucketWindow, CompileError, ConcurrentFreeGoal, Conflict, ConflictSeverity,
     ConsecutiveRunLimit, DEFAULT_CAPACITY_DIMENSION, DayRule, DayRuleKind, DayTemplate, EntityRef,
-    GroupMember, GroupMembership, IdleBounds, IsolatedBlockGoal, JointPresenceGoal,
+    GroupMember, GroupMembership, IdleBounds, IsolatedBlockGoal, JointPresenceGoal, LoadLimitGoal,
     MaximumActiveBuckets, MaximumBucketStarts, MaximumDailyLoad, MaximumDistinctPerBucket,
     MinimumBreak, Participant, ParticipantChoiceGroup, ParticipantConflictPolicy,
     ParticipantCostGoal, ParticipantGroup, ParticipantGroupId, ParticipantId, ParticipantPool,

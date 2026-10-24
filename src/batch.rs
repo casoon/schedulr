@@ -2,8 +2,8 @@ use crate::active_buckets::ActiveBucketLimit;
 use crate::bucket_rules::{
     ActivityGoalObjective, ActivityGoalShape, BucketRule, BucketRuleKind, ChoiceCostObjective,
     ConcurrentFreeObjective, DistinctPerBucket, GoalTask, IsolatedBlockObjective,
-    JointPresenceObjective, JointTask, Proximity, RoomChangeObjective, RoomOptions, RoomTask,
-    Track,
+    JointPresenceObjective, JointTask, LoadLimitObjective, Proximity, RoomChangeObjective,
+    RoomOptions, RoomTask, Track,
 };
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
@@ -1446,6 +1446,27 @@ fn build_problem_internal(
                 goal.change_weight,
                 goal.travel_weight,
             )),
+        );
+    }
+
+    for goal in &problem.load_limit_goals {
+        let tasks = load_tasks_for(
+            problem,
+            &expanded_activities,
+            &variables,
+            &fixed_resources,
+            &fixed_participants,
+            &selected_resources,
+            &selected_participants,
+            goal.entity,
+        );
+        if tasks.is_empty() {
+            continue;
+        }
+        builder.add_scored_objective(
+            &goal.category,
+            score_level(goal.level),
+            Arc::new(LoadLimitObjective::new(tasks, goal.limit, goal.weight)),
         );
     }
 
