@@ -9,6 +9,11 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Added
+
+- **Goals:** `ParticipantCostGoal` prices the participants activities choose from a candidate
+  requirement (`SchedulingProblem::with_participant_cost_goal`), see the goals guide.
+
 ### Changed
 
 - **Website:** the [start page](https://casoon.github.io/schedulr/) shows a recorded run of the

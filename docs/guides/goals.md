@@ -142,6 +142,26 @@ let problem = problem
     });
 ```
 
+## Participants
+
+`ParticipantCostGoal` is the participant-side twin of `ResourceCostGoal`: every participant an
+activity **chooses** from a candidate requirement costs its entry in `costs` (or `default_cost`),
+times `weight`. Fixed participants are not a choice and cost nothing. That expresses "keep the
+one chosen last time" or "an unusual candidate only when nothing else works".
+
+```rust
+use schedulr::{ActivityId, ParticipantCostGoal, ParticipantId, ScoreLevel};
+
+let problem = problem.with_participant_cost_goal(ParticipantCostGoal {
+    category: "same person as before".to_string(),
+    level: ScoreLevel::Medium,
+    weight: 5,
+    activities: vec![ActivityId(1), ActivityId(2)],
+    costs: vec![(ParticipantId(3), 0)],
+    default_cost: 1,
+});
+```
+
 ## Presence and free time of several entities
 
 These three goals have no constructor; build them as struct literals with the fields below plus

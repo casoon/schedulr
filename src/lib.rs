@@ -22,14 +22,14 @@ pub use model::{
     ConsecutiveRunLimit, DEFAULT_CAPACITY_DIMENSION, DayRule, DayRuleKind, DayTemplate, EntityRef,
     GroupMember, GroupMembership, IdleBounds, IsolatedBlockGoal, JointPresenceGoal,
     MaximumActiveBuckets, MaximumBucketStarts, MaximumDailyLoad, MaximumDistinctPerBucket,
-    MinimumBreak, Participant, ParticipantChoiceGroup, ParticipantConflictPolicy, ParticipantGroup,
-    ParticipantGroupId, ParticipantId, ParticipantPool, ParticipantPoolId, ParticipantRequirement,
-    ProposedActivity, ProximityMode, Recurrence, Resource, ResourceCostGoal, ResourceId,
-    ResourcePool, ResourcePoolId, ResourceRequirement, RoomChangeGoal, ScheduleTemplate,
-    SchedulingProblem, Score, ScoreComponent, ScoreLevel, ScoreRule, ScoreRuleKind, SlotTemplate,
-    SoftGoal, SoftGoalKind, SoftPenalty, Solution, SolutionCheck, SolveResult, SolveStatistics,
-    SolveStatus, TimePreference, TimeWindow, bucket_load_blocks, bucket_load_pattern,
-    bucket_windows, matches_bucket_load_pattern,
+    MinimumBreak, Participant, ParticipantChoiceGroup, ParticipantConflictPolicy,
+    ParticipantCostGoal, ParticipantGroup, ParticipantGroupId, ParticipantId, ParticipantPool,
+    ParticipantPoolId, ParticipantRequirement, ProposedActivity, ProximityMode, Recurrence,
+    Resource, ResourceCostGoal, ResourceId, ResourcePool, ResourcePoolId, ResourceRequirement,
+    RoomChangeGoal, ScheduleTemplate, SchedulingProblem, Score, ScoreComponent, ScoreLevel,
+    ScoreRule, ScoreRuleKind, SlotTemplate, SoftGoal, SoftGoalKind, SoftPenalty, Solution,
+    SolutionCheck, SolveResult, SolveStatistics, SolveStatus, TimePreference, TimeWindow,
+    bucket_load_blocks, bucket_load_pattern, bucket_windows, matches_bucket_load_pattern,
 };
 pub use repair::{RepairOptions, RepairOutcome, RepairResult};
 pub use state::SchedulingState;

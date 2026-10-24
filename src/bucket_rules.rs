@@ -739,21 +739,23 @@ fn chosen(options: &RoomOptions, assignment: &HashMap<VariableId, i64>) -> Vec<R
         .collect()
 }
 
-/// What choosing a room costs (timbra plan 69, package C): per task the cost of the chosen
-/// rooms; a room not listed costs `default_cost`.
+/// What choosing a room or a participant costs (timbra plan 69, package C; plan 70): per task the
+/// cost of the chosen options; an option not listed costs `default_cost`.
 #[derive(Debug)]
-pub(crate) struct ResourceCostObjective {
-    tasks: Vec<RoomOptions>,
-    costs: HashMap<ResourceId, i64>,
+pub(crate) struct ChoiceCostObjective<K> {
+    name: &'static str,
+    tasks: Vec<Vec<(K, Option<VariableId>)>>,
+    costs: HashMap<K, i64>,
     default_cost: i64,
     weight: i64,
     scope: Vec<VariableId>,
 }
 
-impl ResourceCostObjective {
+impl<K: Copy + Eq + std::hash::Hash> ChoiceCostObjective<K> {
     pub(crate) fn new(
-        tasks: Vec<RoomOptions>,
-        costs: HashMap<ResourceId, i64>,
+        name: &'static str,
+        tasks: Vec<Vec<(K, Option<VariableId>)>>,
+        costs: HashMap<K, i64>,
         default_cost: i64,
         weight: i64,
     ) -> Self {
@@ -765,6 +767,7 @@ impl ResourceCostObjective {
         scope.sort_unstable();
         scope.dedup();
         Self {
+            name,
             tasks,
             costs,
             default_cost,
@@ -774,9 +777,11 @@ impl ResourceCostObjective {
     }
 }
 
-impl Objective for ResourceCostObjective {
+impl<K: Copy + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync> Objective
+    for ChoiceCostObjective<K>
+{
     fn name(&self) -> &str {
-        "ResourceCost"
+        self.name
     }
 
     fn scope(&self) -> &[VariableId] {
@@ -787,13 +792,11 @@ impl Objective for ResourceCostObjective {
         let total: i64 = self
             .tasks
             .iter()
-            .flat_map(|options| chosen(options, assignment))
-            .map(|resource| {
-                self.costs
-                    .get(&resource)
-                    .copied()
-                    .unwrap_or(self.default_cost)
+            .flatten()
+            .filter(|(_, presence)| {
+                presence.is_none_or(|presence| assignment.get(&presence) == Some(&1))
             })
+            .map(|(option, _)| self.costs.get(option).copied().unwrap_or(self.default_cost))
             .sum();
         penalty(self.weight, total)
     }
