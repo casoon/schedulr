@@ -460,7 +460,31 @@ fn analyze_spreads_demand_over_candidates_without_rounding_up() {
             bottleneck.utilization
         );
     }
-    assert_eq!(analysis.feasibility_percent, 100.0);
+    assert!((analysis.feasibility_percent - 75.0).abs() < 1e-9);
+}
+
+#[test]
+fn feasibility_is_the_headroom_of_the_busiest_bottleneck() {
+    // One participant, `demand` one-slot activities in a horizon of 10: empty, 90 %, full and
+    // overbooked.
+    let analyze = |demand: u64, horizon: i64| {
+        let person = Participant::new(ParticipantId(1), "Person");
+        let activities = (0..demand)
+            .map(|id| {
+                Activity::new(ActivityId(id + 1), "a", TimeWindow::new(0, horizon), 1)
+                    .with_participant_requirement(
+                        ParticipantRequirement::matching().with_candidate(person.id()),
+                    )
+            })
+            .collect();
+        compile(&SchedulingProblem::new(vec![], vec![person], activities))
+            .unwrap()
+            .analyze()
+    };
+    assert_eq!(analyze(0, 10).feasibility_percent, 100.0);
+    assert!((analyze(9, 10).feasibility_percent - 10.0).abs() < 1e-9);
+    assert_eq!(analyze(10, 10).feasibility_percent, 0.0);
+    assert_eq!(analyze(12, 10).feasibility_percent, 0.0);
 }
 
 #[test]

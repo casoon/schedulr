@@ -88,8 +88,9 @@ if !check.is_feasible {
 required time (duration times units, spread evenly over the candidate resources of a flexible
 requirement) with the available time over the horizon (the academic period, or the span of all
 activity windows). The result is a list of `Bottleneck`s sorted by utilisation, and a
-`feasibility_percent` of 100 divided by the highest utilisation, capped at 100. A value below 100
-means at least one resource or person is overbooked on paper.
+`feasibility_percent`: the headroom of the most loaded one, 100 minus the highest utilisation in
+percent, limited to 0..100. A value below 10 means a utilisation above 90 percent, 0 means a
+resource or person is fully booked or overbooked on paper. Without any demand it is 100.
 
 ## evaluate_move and suggest
 
