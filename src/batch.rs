@@ -1545,6 +1545,18 @@ impl InternalCompiled {
         self.conflicts_from_violations(self.graph.check_incremental(committed, proposed))
     }
 
+    /// The conflicts of the constraints adjacent to `activity`'s time, against `committed` as it
+    /// stands — what [`Self::check_incremental`] reports for a move onto the current window,
+    /// without copying the assignment.
+    pub(crate) fn check_in_place(
+        &self,
+        committed: &UnifierAssignment,
+        activity: ActivityId,
+    ) -> Vec<Conflict> {
+        let (start, end) = self.variables_for(activity);
+        self.conflicts_from_violations(self.graph.check_adjacent(committed, &[start, end]))
+    }
+
     pub(crate) fn assignment_map(&self, solution: &Solution) -> UnifierAssignment {
         let mut assignment = UnifierAssignment::new();
         for item in &solution.assignments {

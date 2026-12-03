@@ -331,3 +331,77 @@ fn a_stale_solution_is_refused_instead_of_panicking() {
         );
     }
 }
+
+/// `conflicts_in_place` is the one-pass form of "move every activity to where it already is":
+/// per activity exactly what `evaluate_changes` reports for that no-op move — for a clean
+/// plan, for a double booking, for a window outside the domain and for a stale solution.
+#[test]
+fn conflicts_in_place_match_a_no_op_move_per_activity() {
+    let compiled = fixture();
+    let both = [ActivityId(1), ActivityId(2)];
+    let clashing = Solution {
+        assignments: vec![
+            Assignment::new(ActivityId(1), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+            Assignment::new(ActivityId(2), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+        ],
+        score: Score::default(),
+        score_components: Vec::new(),
+    };
+    let too_long = Solution {
+        assignments: vec![
+            Assignment::new(ActivityId(1), TimeWindow::new(0, 2)).with_resource(ResourceId(1)),
+            Assignment::new(ActivityId(2), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+        ],
+        score: Score::default(),
+        score_components: Vec::new(),
+    };
+    let mut stale = baseline();
+    stale
+        .assignments
+        .push(Assignment::new(ActivityId(99), TimeWindow::new(2, 3)).with_resource(ResourceId(1)));
+
+    for (name, solution) in [
+        ("clean", baseline()),
+        ("clashing", clashing),
+        ("too long", too_long),
+        ("stale", stale),
+    ] {
+        let in_place = compiled.conflicts_in_place(&solution, &both);
+        assert_eq!(in_place.len(), both.len(), "{name}");
+        for (answer, activity) in in_place.iter().zip(both) {
+            let window = solution
+                .assignments
+                .iter()
+                .find(|assignment| assignment.activity == activity)
+                .unwrap()
+                .window;
+            let reference =
+                compiled.evaluate_changes(&solution, &[ChangeRequest::Move { activity, window }]);
+            assert_eq!(answer.activity, activity, "{name}");
+            assert_eq!(answer.hard_violations, reference.hard_violations, "{name}");
+            assert_eq!(answer.warnings, reference.warnings, "{name}");
+        }
+    }
+    // The clashing plan really does conflict, so the comparison above is not vacuous.
+    let clash = compiled.conflicts_in_place(
+        &Solution {
+            assignments: vec![
+                Assignment::new(ActivityId(1), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+                Assignment::new(ActivityId(2), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+            ],
+            score: Score::default(),
+            score_components: Vec::new(),
+        },
+        &both,
+    );
+    assert!(clash.iter().all(|entry| !entry.hard_violations.is_empty()));
+}
+
+#[test]
+fn conflicts_in_place_refuse_an_activity_the_solution_does_not_assign() {
+    let answer = fixture().conflicts_in_place(&baseline(), &[ActivityId(7)]);
+    assert_eq!(
+        answer[0].hard_violations[0].constraint_name,
+        "ActivityDomain"
+    );
+}

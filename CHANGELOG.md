@@ -11,6 +11,9 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ### Added
 
+- **Explaining:** `CompiledProblem::conflicts_in_place` answers for many activities at once what
+  `evaluate_changes` reports for a move onto the window each already holds, in one pass over the
+  solution and without scoring (`InPlaceConflicts`).
 - **Goals:** `ParticipantCostGoal` prices the participants activities choose from a candidate
   requirement (`SchedulingProblem::with_participant_cost_goal`), see the goals guide.
 - **Goals:** `LoadLimitGoal` puts a soft cap on one entity's total load over the horizon
