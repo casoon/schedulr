@@ -1536,6 +1536,35 @@ pub struct ResourceCostGoal {
     pub default_cost: i64,
 }
 
+/// What choosing a participant costs — the participant-side twin of [`ResourceCostGoal`]: "keep
+/// the one chosen last time", "an unusual candidate only when nothing else works". Every
+/// participant an activity **chooses** from a candidate requirement costs its entry in `costs`,
+/// an unlisted one `default_cost`, times `weight`. Fixed participants are not a choice and cost
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantCostGoal {
+    /// Stable category shown in [`Solution::score_components`].
+    pub category: String,
+    pub level: ScoreLevel,
+    pub weight: i64,
+    pub activities: Vec<ActivityId>,
+    pub costs: Vec<(ParticipantId, i64)>,
+    pub default_cost: i64,
+}
+
+/// A soft cap on how much one entity carries over the whole horizon — "no more than the agreed
+/// hours". Every unit of occupied time (times demand) over `limit` costs `weight`, counting fixed
+/// activities and the ones the entity is chosen for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadLimitGoal {
+    /// Stable category shown in [`Solution::score_components`].
+    pub category: String,
+    pub level: ScoreLevel,
+    pub weight: i64,
+    pub entity: EntityRef,
+    pub limit: i64,
+}
+
 /// Resource changes of one entity inside each bucket: every two consecutive activities in
 /// different resources cost `change_weight` — "fewer room changes for a teacher". When the two
 /// resources lie at different `locations` and less than `travel_gap` units separate the
@@ -1909,6 +1938,10 @@ pub struct SchedulingProblem {
     pub activity_goals: Vec<ActivityGoal>,
     /// Costs for which resources a set of activities ends up using.
     pub resource_cost_goals: Vec<ResourceCostGoal>,
+    /// Costs for which participants a set of activities chooses.
+    pub participant_cost_goals: Vec<ParticipantCostGoal>,
+    /// Soft caps on one entity's total load.
+    pub load_limit_goals: Vec<LoadLimitGoal>,
     /// Costs for resource changes and travel between locations of one entity.
     pub room_change_goals: Vec<RoomChangeGoal>,
     /// Groups whose activities must select the same participant (plan 33.1).
@@ -1951,6 +1984,8 @@ impl SchedulingProblem {
             concurrent_free_goals: Vec::new(),
             activity_goals: Vec::new(),
             resource_cost_goals: Vec::new(),
+            participant_cost_goals: Vec::new(),
+            load_limit_goals: Vec::new(),
             room_change_goals: Vec::new(),
             participant_choice_groups: Vec::new(),
             soft_goals: Vec::new(),
@@ -2139,6 +2174,18 @@ impl SchedulingProblem {
     /// Adds a cost for which resources a set of activities ends up using.
     pub fn with_resource_cost_goal(mut self, goal: ResourceCostGoal) -> Self {
         self.resource_cost_goals.push(goal);
+        self
+    }
+
+    /// Adds a cost for which participants a set of activities chooses.
+    pub fn with_participant_cost_goal(mut self, goal: ParticipantCostGoal) -> Self {
+        self.participant_cost_goals.push(goal);
+        self
+    }
+
+    /// Adds a soft cap on one entity's total load.
+    pub fn with_load_limit_goal(mut self, goal: LoadLimitGoal) -> Self {
+        self.load_limit_goals.push(goal);
         self
     }
 

@@ -142,6 +142,43 @@ let problem = problem
     });
 ```
 
+## Participants
+
+`ParticipantCostGoal` is the participant-side twin of `ResourceCostGoal`: every participant an
+activity **chooses** from a candidate requirement costs its entry in `costs` (or `default_cost`),
+times `weight`. Fixed participants are not a choice and cost nothing. That expresses "keep the
+one chosen last time" or "an unusual candidate only when nothing else works".
+
+```rust
+use schedulr::{ActivityId, ParticipantCostGoal, ParticipantId, ScoreLevel};
+
+let problem = problem.with_participant_cost_goal(ParticipantCostGoal {
+    category: "same person as before".to_string(),
+    level: ScoreLevel::Medium,
+    weight: 5,
+    activities: vec![ActivityId(1), ActivityId(2)],
+    costs: vec![(ParticipantId(3), 0)],
+    default_cost: 1,
+});
+```
+
+`LoadLimitGoal` caps how much one entity carries over the whole horizon: every unit of
+occupied time (times demand) over `limit` costs `weight`, counting fixed activities and the ones
+the entity is chosen for. Start times do not matter. Together with a participant cost that
+expresses "the cheaper candidate, but not beyond the agreed hours".
+
+```rust
+use schedulr::{EntityRef, LoadLimitGoal, ParticipantId, ScoreLevel};
+
+let problem = problem.with_load_limit_goal(LoadLimitGoal {
+    category: "agreed hours".to_string(),
+    level: ScoreLevel::Strong,
+    weight: 3,
+    entity: EntityRef::Participant(ParticipantId(3)),
+    limit: 25,
+});
+```
+
 ## Presence and free time of several entities
 
 These three goals have no constructor; build them as struct literals with the fields below plus

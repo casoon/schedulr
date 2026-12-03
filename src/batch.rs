@@ -1,8 +1,9 @@
 use crate::active_buckets::ActiveBucketLimit;
 use crate::bucket_rules::{
-    ActivityGoalObjective, ActivityGoalShape, BucketRule, BucketRuleKind, ConcurrentFreeObjective,
-    DistinctPerBucket, GoalTask, IsolatedBlockObjective, JointPresenceObjective, JointTask,
-    Proximity, ResourceCostObjective, RoomChangeObjective, RoomOptions, RoomTask, Track,
+    ActivityGoalObjective, ActivityGoalShape, BucketRule, BucketRuleKind, ChoiceCostObjective,
+    ConcurrentFreeObjective, DistinctPerBucket, GoalTask, IsolatedBlockObjective,
+    JointPresenceObjective, JointTask, LoadLimitObjective, Proximity, RoomChangeObjective,
+    RoomOptions, RoomTask, Track,
 };
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
@@ -1378,7 +1379,35 @@ fn build_problem_internal(
         builder.add_scored_objective(
             &goal.category,
             score_level(goal.level),
-            Arc::new(ResourceCostObjective::new(
+            Arc::new(ChoiceCostObjective::new(
+                "ResourceCost",
+                tasks,
+                goal.costs.iter().copied().collect(),
+                goal.default_cost,
+                goal.weight,
+            )),
+        );
+    }
+    for goal in &problem.participant_cost_goals {
+        let tasks: Vec<Vec<(ParticipantId, Option<VariableId>)>> = goal
+            .activities
+            .iter()
+            .filter_map(|id| selected_participants.get(id))
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .map(|&(participant, presence)| (participant, Some(presence)))
+                    .collect()
+            })
+            .collect();
+        if tasks.is_empty() {
+            continue;
+        }
+        builder.add_scored_objective(
+            &goal.category,
+            score_level(goal.level),
+            Arc::new(ChoiceCostObjective::new(
+                "ParticipantCost",
                 tasks,
                 goal.costs.iter().copied().collect(),
                 goal.default_cost,
@@ -1417,6 +1446,27 @@ fn build_problem_internal(
                 goal.change_weight,
                 goal.travel_weight,
             )),
+        );
+    }
+
+    for goal in &problem.load_limit_goals {
+        let tasks = load_tasks_for(
+            problem,
+            &expanded_activities,
+            &variables,
+            &fixed_resources,
+            &fixed_participants,
+            &selected_resources,
+            &selected_participants,
+            goal.entity,
+        );
+        if tasks.is_empty() {
+            continue;
+        }
+        builder.add_scored_objective(
+            &goal.category,
+            score_level(goal.level),
+            Arc::new(LoadLimitObjective::new(tasks, goal.limit, goal.weight)),
         );
     }
 

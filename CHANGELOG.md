@@ -9,8 +9,19 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Added
+
+- **Goals:** `ParticipantCostGoal` prices the participants activities choose from a candidate
+  requirement (`SchedulingProblem::with_participant_cost_goal`), see the goals guide.
+- **Goals:** `LoadLimitGoal` puts a soft cap on one entity's total load over the horizon
+  (`SchedulingProblem::with_load_limit_goal`).
+
 ### Changed
 
+- **Explain:** `feasibility_percent` is the headroom of the most loaded bottleneck (100 minus the
+  highest utilisation, limited to 0..100) instead of 100 divided by it, so it drops below 10 once a
+  resource is more than 90 percent booked; see
+  [analysis and repair](https://casoon.github.io/schedulr/docs/guides/analysis-and-repair/).
 - **Website:** the [start page](https://casoon.github.io/schedulr/) shows a recorded run of the
   `workshop_plan` example and a diagram of how a problem is compiled, solved and explained; the
   full quickstart code lives in the

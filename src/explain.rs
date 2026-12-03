@@ -18,6 +18,10 @@ pub struct Bottleneck {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
+    /// Headroom of the most loaded bottleneck in percent: 100 minus its utilisation, limited
+    /// to 0..=100. A value below 10 means a utilisation above 90 %; 0 means a full or
+    /// overbooked bottleneck. Without bottlenecks or demand it is 100 — whether that reads as
+    /// "nothing to assess" is left to the caller, who can inspect `bottlenecks`.
     pub feasibility_percent: f64,
     pub bottlenecks: Vec<Bottleneck>,
 }
@@ -256,7 +260,7 @@ impl CompiledProblem {
             .first()
             .map_or(0.0, |bottleneck| bottleneck.utilization);
         Analysis {
-            feasibility_percent: (100.0 / maximum.max(1.0)).clamp(0.0, 100.0),
+            feasibility_percent: (100.0 * (1.0 - maximum)).clamp(0.0, 100.0),
             bottlenecks,
         }
     }
