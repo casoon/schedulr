@@ -85,6 +85,14 @@ pub struct ChangeEvaluation {
     pub candidate: Solution,
 }
 
+/// What one activity conflicts with where it stands — see [`CompiledProblem::conflicts_in_place`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPlaceConflicts {
+    pub activity: ActivityId,
+    pub hard_violations: Vec<Conflict>,
+    pub warnings: Vec<Conflict>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestion {
     pub activity: ActivityId,
@@ -512,6 +520,90 @@ impl CompiledProblem {
             score_components,
             candidate,
         )
+    }
+
+    /// The conflicts each of `activities` has **where it stands** in `solution` — per activity
+    /// the same blocking violations and warnings [`Self::evaluate_changes`] reports for a move
+    /// onto the window it already holds (including the domain check), in one pass over the
+    /// solution instead of one full evaluation per activity. Scores are not computed.
+    ///
+    /// An activity the solution does not assign is answered with a blocking `ActivityDomain`
+    /// violation, and a solution naming an activity the problem does not contain is refused for
+    /// every activity, exactly like `evaluate_changes` does.
+    pub fn conflicts_in_place(
+        &self,
+        solution: &Solution,
+        activities: &[ActivityId],
+    ) -> Vec<InPlaceConflicts> {
+        let refused =
+            |activity: ActivityId, message: &str, involved: ActivityId| InPlaceConflicts {
+                activity,
+                hard_violations: vec![Conflict {
+                    severity: ConflictSeverity::Blocking,
+                    constraint_name: "ActivityDomain".to_string(),
+                    involved: vec![involved],
+                    entity: Some(EntityRef::Activity(involved)),
+                    message: message.to_string(),
+                }],
+                warnings: Vec::new(),
+            };
+        if let Some(stale) = solution
+            .assignments
+            .iter()
+            .find(|assignment| !self.internal.knows_activity(assignment.activity))
+        {
+            return activities
+                .iter()
+                .map(|&activity| {
+                    refused(
+                        activity,
+                        "solution refers to an activity that is not part of the problem",
+                        stale.activity,
+                    )
+                })
+                .collect();
+        }
+        let committed = self.internal.assignment_map(solution);
+        let windows = solution
+            .assignments
+            .iter()
+            .map(|assignment| (assignment.activity, assignment.window))
+            .collect::<BTreeMap<_, _>>();
+        let models = self
+            .problem
+            .activities
+            .iter()
+            .map(|model| (model.id(), model))
+            .collect::<BTreeMap<_, _>>();
+        activities
+            .iter()
+            .map(|&activity| {
+                let (Some(window), Some(model)) = (windows.get(&activity), models.get(&activity))
+                else {
+                    return refused(activity, "unknown activity", activity);
+                };
+                if window.duration() != Some(model.duration())
+                    || window.start < model.allowed_window().start
+                    || window.end > model.allowed_window().end
+                {
+                    return refused(
+                        activity,
+                        "proposed window is outside the activity domain",
+                        activity,
+                    );
+                }
+                let (hard_violations, warnings) = self
+                    .internal
+                    .check_in_place(&committed, activity)
+                    .into_iter()
+                    .partition(|conflict| conflict.severity == ConflictSeverity::Blocking);
+                InPlaceConflicts {
+                    activity,
+                    hard_violations,
+                    warnings,
+                }
+            })
+            .collect()
     }
 
     fn window_updates(&self, activity: ActivityId, window: TimeWindow) -> [(VariableId, i64); 2] {
