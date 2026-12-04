@@ -21,6 +21,8 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ### Changed
 
+- **Dependencies:** schedulr builds on `unifier` 0.7 instead of 0.6; `conflicts_in_place` uses
+  its `ValidatedGraph::check_adjacent`.
 - **Explain:** `feasibility_percent` is the headroom of the most loaded bottleneck (100 minus the
   highest utilisation, limited to 0..100) instead of 100 divided by it, so it drops below 10 once a
   resource is more than 90 percent booked; see
