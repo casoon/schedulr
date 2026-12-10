@@ -9,6 +9,7 @@ export default defineConfig({
   integrations: [
     casoonPages({
       name: 'schedulr',
+      casoon: { path: '/softwareentwicklung/', label: 'Softwareentwicklung' },
       description:
         'Scheduling framework for Rust: describe activities, resources and time windows, then solve, check or repair the plan with the unifier constraint solver.',
       tagline: 'Scheduling framework for Rust',
