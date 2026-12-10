@@ -21,6 +21,7 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ### Changed
 
+- **Contributors:** the crate is published to crates.io from a tag workflow (`release-crates.yml`) through Trusted Publishing, after approval in the `crates-io` environment.
 - **Dependencies:** schedulr builds on `unifier` 0.7 instead of 0.6; `conflicts_in_place` uses
   its `ValidatedGraph::check_adjacent`.
 - **Explain:** `feasibility_percent` is the headroom of the most loaded bottleneck (100 minus the

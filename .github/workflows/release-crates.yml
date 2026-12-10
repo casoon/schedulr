@@ -1,0 +1,47 @@
+name: Release crates
+
+# Tag-triggered only — never part of the PR path. A `vX.Y.Z` tag publishes the
+# crate(s) to crates.io through Trusted Publishing (no stored token). The job waits
+# for approval in the `crates-io` environment first. `cargo publish` builds each
+# packaged crate against the registry before uploading it.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the crate version
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "${GITHUB_REF_NAME#v}" = "$v"
+      - uses: dtolnay/rust-toolchain@stable
+      # Cargo.toml points unifier at ../unifier for local development. The runner has no such
+      # checkout, so drop the path and use the published crate the version requirement
+      # names, as `cargo publish` does (same step as ci.yml).
+      - name: Use unifier from crates.io
+        run: |
+          sed -i -E 's|^unifier = \{ version = "([^"]+)", path = "\.\./unifier" \}$|unifier = "\1"|' Cargo.toml
+          if grep -n 'path = "../unifier"' Cargo.toml; then echo "unifier path dependency not removed" >&2; exit 1; fi
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for crate in  \
+            schedulr; do
+            # The index may lag behind the previous crate: retry a few times.
+            for attempt in 1 2 3 4 5 6; do
+              if cargo publish --allow-dirty -p "$crate"; then break; fi
+              [ "$attempt" = 6 ] && exit 1
+              sleep 20
+            done
+          done
