@@ -14,7 +14,7 @@ pathwise → unifier → schedulr → (application: timetabling, appointment boo
 
 ## Status
 
-The current release is 0.14. It provides, among others:
+The current release is 0.15. It provides, among others:
 
 - domain-neutral `Resource`, `Participant`, `Activity`, `Assignment`,
   `Score`, and structured `Conflict` types without exposing solver internals;
@@ -110,7 +110,7 @@ if result.status != SolveStatus::Feasible {
 ## Installation
 
 ```toml
-schedulr = "0.14"
+schedulr = "0.15"
 ```
 
 ## Author
