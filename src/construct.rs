@@ -455,7 +455,7 @@ impl InternalCompiled {
                 }
                 used.map_or(0, BTreeSet::len) + opened.get(&holder).map_or(0, Vec::len) < limit
             };
-        // Starts this unit itself already claims per (rule, bucket).
+        // Starts this unit itself already claims per (rule, day).
         let mut own_starts: HashMap<(usize, usize), u64> = HashMap::new();
         // What this unit itself already occupies: two members may not share a holder.
         let mut own: Vec<(Holder, i64, i64)> = Vec::new();
@@ -483,7 +483,7 @@ impl InternalCompiled {
                 opened.entry(holder).or_default().push(bucket);
             }
             for &(rule, limit) in start_limits.get(&activity).into_iter().flatten() {
-                let key = (rule, bucket_of(buckets, start));
+                let key = (rule, day_of(buckets, start));
                 let used = state.starts.get(&key).copied().unwrap_or(0)
                     + own_starts.get(&key).copied().unwrap_or(0);
                 if used >= limit {
@@ -624,7 +624,7 @@ impl InternalCompiled {
             for &(rule, _) in start_limits.get(&activity).into_iter().flatten() {
                 *state
                     .starts
-                    .entry((rule, bucket_of(buckets, start)))
+                    .entry((rule, day_of(buckets, start)))
                     .or_default() += 1;
             }
             if let Some(&pattern) = pattern_group.get(&activity) {
@@ -706,7 +706,7 @@ struct Attempt {
     /// Per (block-shape group, bucket) the placed blocks — two blocks of the same group may not
     /// touch within a bucket, otherwise they would read as one longer block.
     pattern_blocks: HashMap<(usize, usize), Vec<(i64, i64)>>,
-    /// Per (start upper bound, bucket), how many activities already start there.
+    /// Per (start upper bound, day), how many activities already start there.
     starts: HashMap<(usize, usize), u64>,
     /// Per holder with a bucket limit, the buckets in which it is already active.
     active: HashMap<Holder, BTreeSet<usize>>,
@@ -738,12 +738,48 @@ fn bucket_of(buckets: &[BucketRange], value: i64) -> usize {
         .map_or(usize::MAX, |range| range.bucket)
 }
 
+/// The concrete day a start lies in. Unlike [`bucket_of`], the same day of two cycles is two days.
+fn day_of(buckets: &[BucketRange], value: i64) -> usize {
+    buckets
+        .iter()
+        .position(|range| range.start <= value && value < range.end)
+        .unwrap_or(usize::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
-        Activity, ActivityId, Participant, ParticipantChoiceGroup, ParticipantId,
-        ParticipantRequirement, SchedulingProblem, TimeWindow, compile,
+        Activity, ActivityId, DayTemplate, MaximumBucketStarts, Participant,
+        ParticipantChoiceGroup, ParticipantId, ParticipantRequirement, ScheduleTemplate,
+        SchedulingProblem, SlotTemplate, TimeWindow, compile,
     };
+
+    /// A cap on starts holds per concrete day, so one start per day places five activities in five
+    /// one-day cycles.
+    #[test]
+    fn a_placement_uses_the_same_day_of_every_cycle() {
+        let ids = [1, 2, 3, 4, 5].map(ActivityId);
+        let day = (0..4).fold(DayTemplate::new(0), |day, slot| {
+            day.with_slot(SlotTemplate::new(format!("s{slot}"), slot, 1))
+        });
+        let problem = SchedulingProblem::new(
+            vec![],
+            vec![],
+            ids.iter()
+                .map(|&id| Activity::new(id, "lesson", TimeWindow::new(0, 20), 1))
+                .collect(),
+        )
+        .with_schedule_template(ScheduleTemplate::new(4).with_day(day))
+        .with_maximum_bucket_starts(MaximumBucketStarts::new(ids.to_vec(), 1));
+        let internal = compile(&problem).unwrap().internal;
+
+        let start = internal.greedy_start(&problem, None).expect("placeable");
+        let assignment: Vec<_> = start.iter().map(|(&var, &value)| (var, value)).collect();
+        let violations = internal
+            .graph
+            .check_incremental(&Default::default(), &assignment);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
 
     /// The placement fills every participant requirement of an activity, and a choice group picks
     /// somebody all its activities could take — here 2 and one of 4, 5 for each of three.

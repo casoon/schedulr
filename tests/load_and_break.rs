@@ -176,31 +176,103 @@ fn daily_load_respects_day_bucket_boundaries() {
     );
 }
 
-/// Buckets repeat every cycle: value 14 falls into the same bucket as value 4.
+/// The same day of two cycles is two days: a lesson on day 0 of the second cycle leaves the limit
+/// of day 0 in the first cycle untouched, but not that of its own day.
 #[test]
-fn daily_load_buckets_repeat_every_cycle() {
+fn daily_load_counts_the_same_day_of_two_cycles_separately() {
     let teacher = Participant::new(ParticipantId(1), "Teacher");
-    let pinned = Activity::new(ActivityId(1), "pinned", TimeWindow::new(14, 15), 1)
-        .with_participant(teacher.id());
-    let free = Activity::new(ActivityId(2), "free", TimeWindow::new(0, 20), 1)
-        .with_participant(teacher.id());
-    let problem = SchedulingProblem::new(vec![], vec![teacher], vec![pinned, free])
-        .with_calendar(period(0, 20), two_day_template())
-        .with_maximum_daily_load(MaximumDailyLoad::for_participant(ParticipantId(1), 1));
+    let solve = |free_window: TimeWindow| {
+        let pinned = Activity::new(ActivityId(1), "pinned", TimeWindow::new(14, 15), 1)
+            .with_participant(teacher.id());
+        let free =
+            Activity::new(ActivityId(2), "free", free_window, 1).with_participant(teacher.id());
+        let problem = SchedulingProblem::new(vec![], vec![teacher.clone()], vec![pinned, free])
+            .with_calendar(period(0, 20), two_day_template())
+            .with_maximum_daily_load(MaximumDailyLoad::for_participant(ParticipantId(1), 1));
+        compile(&problem).unwrap().solve().status
+    };
 
-    let solution = compile(&problem).unwrap().solve().solution.unwrap();
-    let free_start = solution
-        .assignments
-        .iter()
-        .find(|assignment| assignment.activity == ActivityId(2))
-        .unwrap()
-        .window
-        .start;
-    // Residual 4 (value 14) belongs to day 0 again, so the free lesson must land in day 1.
-    assert!(
-        free_start.rem_euclid(10) >= 5,
-        "value 14 shares day 0's bucket with value 4, forcing the free lesson to day 1: {free_start}"
+    assert_eq!(
+        solve(TimeWindow::new(0, 5)),
+        SolveStatus::Feasible,
+        "day 0 of the first cycle has its own limit"
     );
+    assert_eq!(
+        solve(TimeWindow::new(10, 14)),
+        SolveStatus::Infeasible,
+        "day 0 of the second cycle is already full"
+    );
+}
+
+/// With a 24-hour cycle every calendar day is one bucket, hard and soft: three hours a day fit a
+/// limit of three on each of two days, and a fourth hour on the second day is one too many.
+#[test]
+fn daily_load_with_a_one_day_cycle_applies_to_every_day() {
+    let every_hour = (0..24).fold(DayTemplate::new(0), |day, hour| {
+        day.with_slot(SlotTemplate::new(format!("{hour:02}:00"), hour, 3))
+    });
+    let problem = |last_day_hours: u64, load: MaximumDailyLoad| {
+        let shift = |id: u64, start: i64, hours: u64| {
+            let end = start + i64::try_from(hours).unwrap();
+            Activity::new(ActivityId(id), "shift", TimeWindow::new(start, end), hours)
+                .with_participant(ParticipantId(1))
+        };
+        SchedulingProblem::new(
+            vec![],
+            vec![Participant::new(ParticipantId(1), "Ana")],
+            vec![
+                shift(1, 9, 3),
+                shift(2, 33, 3),
+                shift(3, 40, last_day_hours),
+            ],
+        )
+        .with_calendar(
+            period(0, 48),
+            ScheduleTemplate::new(24).with_day(every_hour.clone()),
+        )
+        .with_maximum_daily_load(load)
+    };
+    let hard = |limit: u64| MaximumDailyLoad::for_participant(ParticipantId(1), limit);
+    let status = |problem: &SchedulingProblem| compile(problem).unwrap().solve().status;
+
+    assert_eq!(status(&problem(1, hard(4))), SolveStatus::Feasible);
+    assert_eq!(status(&problem(1, hard(3))), SolveStatus::Infeasible);
+
+    let soft = hard(3).soft(SoftPenalty::new("daily load", ScoreLevel::Medium, 1));
+    let solution = compile(&problem(1, soft))
+        .unwrap()
+        .solve()
+        .solution
+        .unwrap();
+    assert_eq!(
+        solution.score.medium, -1,
+        "only the one hour over the limit on the second day costs"
+    );
+}
+
+/// An activity across midnight counts in each day with the hours that lie there.
+#[test]
+fn daily_load_splits_an_activity_across_two_days() {
+    let night = Activity::new(ActivityId(1), "night", TimeWindow::new(4, 6), 2)
+        .with_participant(ParticipantId(1));
+    let next_cycle = Activity::new(ActivityId(2), "next", TimeWindow::new(15, 16), 1)
+        .with_participant(ParticipantId(1));
+    let status = |limit: u64| {
+        let problem = SchedulingProblem::new(
+            vec![],
+            vec![Participant::new(ParticipantId(1), "Ana")],
+            vec![night.clone(), next_cycle.clone()],
+        )
+        .with_schedule_template(two_day_template())
+        .with_maximum_daily_load(MaximumDailyLoad::for_participant(ParticipantId(1), limit));
+        compile(&problem).unwrap().solve().status
+    };
+    assert_eq!(
+        status(1),
+        SolveStatus::Feasible,
+        "one hour on each of three days"
+    );
+    assert_eq!(status(0), SolveStatus::Infeasible);
 }
 
 /// An activity shared by several entities is counted for each of them separately; resources and

@@ -845,9 +845,9 @@ fn build_problem_internal(
         selected_capacity_constraints.push((constraint, selected_constraint));
     }
 
-    // MaximumDailyLoad: cap the occupied duration each entity accumulates per period bucket.
+    // MaximumDailyLoad: cap the occupied duration each entity accumulates per concrete day.
     if !problem.maximum_daily_loads.is_empty() {
-        let ranges = load_bucket_ranges(problem, &expanded_activities);
+        let ranges = concrete_bucket_ranges(problem, &expanded_activities);
         for rule in &problem.maximum_daily_loads {
             let tasks = load_tasks_for(
                 &expanded_activities,
@@ -936,9 +936,10 @@ fn build_problem_internal(
         }
     }
 
-    // MaximumBucketStarts: count starts, not time — one unit-length marker task per activity.
+    // MaximumBucketStarts: count starts per concrete day, not time — one unit-length marker task
+    // per activity.
     if !problem.maximum_bucket_starts.is_empty() {
-        let ranges = load_bucket_ranges(problem, &expanded_activities);
+        let ranges = concrete_bucket_ranges(problem, &expanded_activities);
         for rule in &problem.maximum_bucket_starts {
             let tasks: Vec<BucketedTask> = rule
                 .activities
@@ -3570,6 +3571,27 @@ pub(crate) fn load_bucket_ranges(
     bucket_windows(problem.schedule_template.as_ref(), min_value, max_value)
         .into_iter()
         .map(|entry| BucketRange::new(entry.window.start, entry.window.end, entry.bucket))
+        .collect()
+}
+
+/// The [`load_bucket_ranges`] that overlap the activities' windows, numbered from 0 so that every
+/// range is a bucket of its own: Monday of week A and Monday of week B are two days.
+fn concrete_bucket_ranges(
+    problem: &SchedulingProblem,
+    activities: &[Activity],
+) -> Vec<BucketRange> {
+    load_bucket_ranges(problem, activities)
+        .into_iter()
+        .filter(|range| {
+            activities
+                .iter()
+                .any(|activity| activity.allowed_window().start < range.end)
+                && activities
+                    .iter()
+                    .any(|activity| range.start < activity.allowed_window().end)
+        })
+        .enumerate()
+        .map(|(index, range)| BucketRange::new(range.start, range.end, index))
         .collect()
 }
 

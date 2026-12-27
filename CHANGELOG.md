@@ -9,6 +9,13 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Day rules:** `MaximumDailyLoad` and `MaximumBucketStarts` limit every single day instead of
+  adding up the same day of all cycles. Plans over several cycles may carry more than before; with a
+  24-hour cycle the limit no longer covers the whole horizon. Details:
+  [day and bucket rules](https://casoon.github.io/schedulr/docs/guides/day-rules/#buckets).
+
 ### Added
 
 - **Explaining:** `CompiledProblem::conflicts_in_place` answers for many activities at once what

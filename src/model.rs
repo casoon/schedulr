@@ -1082,10 +1082,13 @@ impl SoftPenalty {
 /// bucket (e.g. one day): "sum of occupied duration per resource/participant and period bucket <=
 /// limit".
 ///
-/// Buckets come from the [`ScheduleTemplate`] — one bucket per [`DayTemplate`], repeated over the
-/// cycle; without a schedule template the whole modeled horizon counts as a single bucket. The
-/// limit is applied separately to each entity's assignments: a resource counts the activities that
-/// require it (weighted by the requirement's units), a participant counts the activities it
+/// Buckets come from the [`ScheduleTemplate`] — one per [`DayTemplate`] and cycle, so Monday of
+/// week A and Monday of week B are two days with a limit each. An activity running past the end of
+/// a day counts in each day with the part that lies there. Without a schedule template the whole
+/// modeled horizon counts as a single bucket.
+///
+/// The limit is applied separately to each entity's assignments: a resource counts the activities
+/// that require it (weighted by the requirement's units), a participant counts the activities it
 /// attends.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) the cap becomes a preference: every unit over the
@@ -1125,8 +1128,9 @@ impl MaximumDailyLoad {
 }
 
 /// One bucket a load rule is checked against: a half-open window plus the bucket it belongs to
-/// (plan 25, C1). The bucket index repeats across cycles — the same day of the cycle is the same
-/// bucket in every cycle, which is what makes "per day" mean "per day of the cycle".
+/// (plan 25, C1). The bucket index repeats across cycles — the same day of the cycle has the same
+/// index in every cycle. Only [`MaximumActiveBuckets`] counts per index, the other bucket rules
+/// count per window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketWindow {
     pub bucket: usize,
@@ -1320,7 +1324,8 @@ pub fn matches_bucket_load_pattern(
 ///
 /// Counts activities, not occupied time: a two-unit block counts once, which is what separates
 /// this from [`MaximumDailyLoad`]. The buckets are the schedule template's own (see
-/// [`bucket_windows`]), so what a bucket means stays the caller's business.
+/// [`bucket_windows`]), so what a bucket means stays the caller's business. Monday of week A and
+/// Monday of week B are two days with a limit each.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) every start over the limit costs the penalty's
 /// weight instead.
@@ -1353,7 +1358,8 @@ impl MaximumBucketStarts {
 /// Hard cap on how many period buckets one entity is active in at all — "on at most four days".
 ///
 /// Asks *whether* anything of the entity lies in a bucket, not how much: which buckets stay free
-/// is left to the search, which is what separates it from blocking fixed windows.
+/// is left to the search, which is what separates it from blocking fixed windows. The same day of
+/// every cycle is one bucket here.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) every bucket over the limit costs the penalty's
 /// weight instead.
