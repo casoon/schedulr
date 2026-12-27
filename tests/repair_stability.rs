@@ -209,3 +209,97 @@ fn a_compile_failure_falls_back_to_solve_and_reports_it() {
     let direct = compiled.repair(&stale, &RepairOptions::default());
     assert_eq!(direct.solution, outcome.result.solution);
 }
+
+/// Two people and two devices per step, each pair chosen from one pool of three.
+fn two_of_each() -> SchedulingProblem {
+    let anyone = || ParticipantRequirement::matching();
+    let device = || ResourceRequirement::matching("device", 1);
+    SchedulingProblem::new(
+        (1..=3)
+            .map(|id| Resource::new(ResourceId(id), format!("device {id}"), 1).with_type("device"))
+            .collect(),
+        (1..=3)
+            .map(|id| Participant::new(ParticipantId(id), format!("person {id}")))
+            .collect(),
+        vec![
+            Activity::new(ActivityId(1), "step", TimeWindow::new(0, 3), 1)
+                .with_participant_requirement(anyone())
+                .with_participant_requirement(anyone())
+                .with_requirement(device())
+                .with_requirement(device()),
+        ],
+    )
+}
+
+/// The baseline names two people for two requirements over one pool. Keeping both is no change,
+/// so it costs nothing, and freezing them is possible.
+#[test]
+fn a_repair_keeps_two_choices_from_one_pool() {
+    let compiled = compile(&two_of_each()).unwrap();
+    let baseline = baseline(vec![Assignment {
+        activity: ActivityId(1),
+        window: TimeWindow::new(1, 2),
+        resources: vec![ResourceId(2), ResourceId(3)],
+        participants: vec![ParticipantId(1), ParticipantId(3)],
+    }]);
+    for frozen in [vec![], vec![ActivityId(1)]] {
+        let result = compiled.repair(
+            &baseline,
+            &RepairOptions {
+                frozen: frozen.into_iter().collect(),
+                time_limit: std::time::Duration::from_millis(500),
+                ..RepairOptions::default()
+            },
+        );
+        let repaired = result.solution.expect("the baseline is still valid");
+        assert_eq!(repaired.assignments, baseline.assignments);
+        assert_eq!(repaired.score.strong, 0);
+    }
+}
+
+/// Falling back to a fresh solve gives up the baseline, not what the caller asked for: a frozen
+/// activity stays, a cancelled token stops the search.
+#[test]
+fn a_fallback_solve_keeps_to_the_options() {
+    let lesson = |id: u64| {
+        Activity::new(ActivityId(id), "lesson", TimeWindow::new(0, 5), 1)
+            .with_requirement(ResourceRequirement::matching("room", 1))
+    };
+    let compiled = compile(&SchedulingProblem::new(
+        [1, 2]
+            .map(|id| Resource::new(ResourceId(id), format!("room {id}"), 1).with_type("room"))
+            .to_vec(),
+        vec![],
+        vec![lesson(1), lesson(2)],
+    ))
+    .unwrap();
+    let held = Assignment::new(ActivityId(1), TimeWindow::new(3, 4)).with_resource(ResourceId(2));
+    let stale = baseline(vec![
+        held.clone(),
+        Assignment::new(ActivityId(99), TimeWindow::new(1, 2)).with_resource(ResourceId(1)),
+    ]);
+    let options = RepairOptions {
+        frozen: [ActivityId(1)].into_iter().collect(),
+        ..RepairOptions::default()
+    };
+
+    let outcome = compiled.repair_with_outcome(&stale, &options);
+    assert_eq!(outcome.outcome, RepairOutcome::FellBackToSolve);
+    let solution = outcome.result.solution.expect("a plan exists");
+    assert_eq!(solution.assignments[0], held);
+
+    let token = CancellationToken::new();
+    token.cancel();
+    let cancelled = compiled.repair_with_outcome(
+        &stale,
+        &RepairOptions {
+            cancellation: Some(token),
+            ..RepairOptions::default()
+        },
+    );
+    assert_eq!(cancelled.outcome, RepairOutcome::FellBackToSolve);
+    assert_eq!(
+        cancelled.result.status,
+        SolveStatus::Aborted(schedulr::AbortReason::Cancelled)
+    );
+}

@@ -8,10 +8,11 @@ use crate::bucket_rules::{
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
     CompileError, Conflict, ConflictSeverity, DayRuleKind, EntityRef, GroupMember, IdleBounds,
-    Participant, ParticipantGroupId, ParticipantId, ParticipantRequirement, ProximityMode,
-    Resource, ResourceId, ResourcePool, ResourceRequirement, SchedulingProblem, Score,
-    ScoreComponent, ScoreLevel, ScoreRule, ScoreRuleKind, SoftGoal, SoftGoalKind, SoftPenalty,
-    Solution, SolutionCheck, SolveResult, SolveStatistics, SolveStatus, TimeWindow, bucket_windows,
+    Participant, ParticipantChoiceGroup, ParticipantGroupId, ParticipantId, ParticipantRequirement,
+    ProximityMode, Resource, ResourceId, ResourcePool, ResourceRequirement, SchedulingProblem,
+    Score, ScoreComponent, ScoreLevel, ScoreRule, ScoreRuleKind, SoftGoal, SoftGoalKind,
+    SoftPenalty, Solution, SolutionCheck, SolveResult, SolveStatistics, SolveStatus, TimeWindow,
+    bucket_windows,
 };
 use crate::pairwise_distance::PairwiseDistance;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -120,6 +121,10 @@ pub struct CompiledProblem {
     pub(crate) problem: SchedulingProblem,
 }
 
+/// Per activity, one entry per flexible requirement (a *slot*), each holding that slot's candidates
+/// with the presence variable standing for "this slot takes this candidate".
+pub(crate) type Slots<T> = BTreeMap<ActivityId, Vec<Vec<(T, VariableId)>>>;
+
 #[derive(Debug)]
 pub(crate) struct InternalCompiled {
     pub(crate) graph: ValidatedGraph,
@@ -134,19 +139,21 @@ pub(crate) struct InternalCompiled {
     /// requirement use" are different questions — [`InternalCompiled::assignment_map`] needs
     /// the second one to map a `Solution` back onto the model. Consumers that only need the
     /// first flatten this.
-    pub(crate) selected_resources: BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>>,
+    pub(crate) selected_resources: Slots<ResourceId>,
     pub(crate) fixed_resources: BTreeMap<ActivityId, Vec<ResourceId>>,
-    pub(crate) selected_participants: BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
+    /// The participant counterpart of [`Self::selected_resources`], grouped the same way.
+    pub(crate) selected_participants: Slots<ParticipantId>,
     pub(crate) fixed_participants: BTreeMap<ActivityId, Vec<ParticipantId>>,
     selected_capacity_constraints: Vec<(ConstraintId, Arc<SelectedResourceCapacity>)>,
     constraint_entities: HashMap<ConstraintId, EntityRef>,
-    /// The constraints that enforce an **availability** (calendar closures), not a collision.
-    /// They belong to a person or a resource and therefore carry its name — but their severity
-    /// does not follow the collision policy: a school may treat two lessons of the same person
-    /// colliding as a warning; a lesson lying in a time when that person does not exist, not.
-    calendar_constraints: HashSet<ConstraintId>,
+    /// The constraints that keep a participant from being in two places at once. Only these follow
+    /// [`SchedulingProblem::participant_conflict_policy`]: a booking desk may treat two
+    /// appointments of the same person colliding as a warning. Every other rule about a person —
+    /// availability, day rules, active buckets — is as hard as the caller declared it.
+    participant_collisions: HashSet<ConstraintId>,
     /// Resolved from [`SchedulingProblem::participant_conflict_policy`] once, at compile time.
     participant_conflict_severity: ConflictSeverity,
+    resource_capacities: BTreeMap<ResourceId, u32>,
     resource_names: BTreeMap<ResourceId, String>,
     participant_names: BTreeMap<ParticipantId, String>,
 }
@@ -382,9 +389,12 @@ impl CompiledProblem {
     /// (plan 31, E0.1). Equivalent to the union of the no-op probes
     /// [`CompiledProblem::evaluate_move`] would run per assignment, but in one call.
     ///
-    /// Unknown activities become a blocking `ActivityDomain` conflict each, activities the
-    /// solution omits a blocking `Unassigned` conflict each — a partial solution is reported,
-    /// never rejected by a panic.
+    /// On top of that every assignment is checked by itself: an unknown activity, a second
+    /// assignment of the same one, a window outside its domain, and a resource or participant it
+    /// requires outright but does not list become a blocking `ActivityDomain` conflict each. An
+    /// assignment listing no resources (or participants) at all leaves them unstated, which is not
+    /// a conflict. Activities the solution omits become a blocking `Unassigned` conflict each — a
+    /// partial solution is reported, never rejected by a panic.
     pub fn check(&self, solution: &Solution) -> SolutionCheck {
         self.internal.check(solution)
     }
@@ -491,7 +501,7 @@ fn build_problem_internal(
             let candidates = resolve_requirement(problem, requirement);
             if candidates.len() == 1 && requirement.exact_resource().is_some() {
                 let resource = candidates[0];
-                compiled.require_resource(resource_map[&resource], requirement.units());
+                compiled.require_resource(resource_map[&resource], requirement.parallel_units());
                 calendar_entities.extend(
                     apply_resource_calendar(
                         &mut builder,
@@ -609,10 +619,8 @@ fn build_problem_internal(
         return Err(CompileError::new(errors));
     }
 
-    let mut selected_resources: BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>> =
-        BTreeMap::new();
-    let mut selected_participants: BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>> =
-        BTreeMap::new();
+    let mut selected_resources: Slots<ResourceId> = BTreeMap::new();
+    let mut selected_participants: Slots<ParticipantId> = BTreeMap::new();
     let compiled_by_activity: BTreeMap<_, _> = expanded_activities
         .iter()
         .zip(&compiled_activities)
@@ -695,7 +703,7 @@ fn build_problem_internal(
                             .expect("compiled activity exists")
                             .duration(),
                     ),
-                    demand: requirement.units(),
+                    demand: requirement.parallel_units(),
                     presence: Some(presence),
                 });
         }
@@ -710,11 +718,14 @@ fn build_problem_internal(
             })
             .collect::<Vec<_>>();
         builder.add_exactly_one(presences.clone(), 1);
+        selected_participants.entry(activity_id).or_default().push(
+            candidates
+                .iter()
+                .copied()
+                .zip(presences.iter().copied())
+                .collect(),
+        );
         for (&participant, &presence) in candidates.iter().zip(&presences) {
-            selected_participants
-                .entry(activity_id)
-                .or_default()
-                .push((participant, presence));
             let interval = compiled_by_activity[&activity_id].interval();
             calendar_entities.extend(
                 apply_optional_participant_calendar(
@@ -745,51 +756,31 @@ fn build_problem_internal(
         }
     }
 
-    // Each candidate of a participant choice group gets one equality constraint over its
-    // presence variables, forcing every activity in the group to select it together (plan 33.1).
+    // One constraint per participant choice group (plan 33.1). The time variables are in its scope
+    // too, so a `check_incremental` after any move re-validates the group's agreement instead of
+    // skipping a constraint whose presence variables did not move.
     for group in &problem.participant_choice_groups {
-        let candidate_sets: Vec<BTreeSet<ParticipantId>> = group
-            .activities
-            .iter()
-            .map(|activity| {
-                selected_participants
-                    .get(activity)
-                    .into_iter()
-                    .flatten()
-                    .map(|(participant, _)| *participant)
+        if group.activities.is_empty() {
+            continue;
+        }
+        let choices: Vec<Vec<Vec<VariableId>>> = common_candidates(group, &selected_participants)
+            .into_iter()
+            .map(|candidate| {
+                group
+                    .activities
+                    .iter()
+                    .map(|activity| presences_of(&selected_participants, *activity, candidate))
                     .collect()
             })
             .collect();
-        let mut intersection = candidate_sets.first().cloned().unwrap_or_default();
-        for set in candidate_sets.iter().skip(1) {
-            intersection = intersection.intersection(set).copied().collect();
-        }
-        for candidate in intersection {
-            let presences: Vec<VariableId> = group
-                .activities
-                .iter()
-                .filter_map(|activity| {
-                    selected_participants.get(activity).and_then(|candidates| {
-                        candidates
-                            .iter()
-                            .find(|(participant, _)| *participant == candidate)
-                            .map(|(_, presence)| *presence)
-                    })
-                })
-                .collect();
-            if presences.len() == group.activities.len() {
-                let mut scope = presences.clone();
-                scope.extend(
-                    group
-                        .activities
-                        .iter()
-                        .filter_map(|activity| variables.get(activity).map(|(start, _)| *start)),
-                );
-                builder.add_constraint(Arc::new(ParticipantChoiceGroupConstraint::new(
-                    presences, scope,
-                )));
-            }
-        }
+        let starts = group
+            .activities
+            .iter()
+            .map(|activity| variables[activity].0)
+            .collect();
+        builder.add_constraint(Arc::new(ParticipantChoiceGroupConstraint::new(
+            choices, starts,
+        )));
     }
 
     let resource_constraints = builder
@@ -802,38 +793,35 @@ fn build_problem_internal(
         .into_iter()
         .map(|(resource, constraint)| (constraint, resource_entities[&resource]))
         .collect();
-    let calendar_constraints: HashSet<ConstraintId> = calendar_entities
+    let mut participant_collisions: HashSet<ConstraintId> = constraint_entities
         .iter()
+        .filter(|(_, entity)| matches!(entity, EntityRef::Participant(_)))
         .map(|(constraint, _)| *constraint)
         .collect();
     constraint_entities.extend(calendar_entities);
 
+    let resource_capacities: BTreeMap<ResourceId, u32> = problem
+        .resources
+        .iter()
+        .map(|resource| (resource.id(), resource.capacity()))
+        .collect();
     let mut selected_capacity_constraints = Vec::new();
     for (resource, mut tasks) in flexible_tasks {
         for activity in &expanded_activities {
-            if fixed_resources
-                .get(&activity.id())
-                .is_some_and(|resources| resources.contains(&resource))
-            {
+            let demand = exact_units(activity, resource);
+            if demand > 0 {
                 tasks.push(SelectedTask {
                     start: variables[&activity.id()].0,
                     duration: duration_as_i64(activity.duration()),
-                    demand: activity
-                        .requirements()
-                        .iter()
-                        .find(|requirement| requirement.exact_resource() == Some(resource))
-                        .map_or(1, ResourceRequirement::units),
+                    demand,
                     presence: None,
                 });
             }
         }
-        let capacity = problem
-            .resources
-            .iter()
-            .find(|candidate| candidate.id() == resource)
-            .expect("validated resource")
-            .capacity();
-        let selected_constraint = Arc::new(SelectedResourceCapacity::new(tasks, capacity));
+        let selected_constraint = Arc::new(SelectedResourceCapacity::new(
+            tasks,
+            resource_capacities[&resource],
+        ));
         let constraint = builder.add_constraint(selected_constraint.clone());
         constraint_entities.insert(constraint, EntityRef::Resource(resource));
         selected_capacity_constraints.push((constraint, selected_constraint));
@@ -841,11 +829,7 @@ fn build_problem_internal(
 
     for (participant, mut tasks) in flexible_participant_tasks {
         for activity in &expanded_activities {
-            let fixed = activity.participants().contains(&participant)
-                || fixed_participants
-                    .get(&activity.id())
-                    .is_some_and(|participants| participants.contains(&participant));
-            if fixed {
+            if is_fixed_participant(activity, participant, &fixed_participants) {
                 tasks.push(SelectedTask {
                     start: variables[&activity.id()].0,
                     duration: duration_as_i64(activity.duration()),
@@ -857,6 +841,7 @@ fn build_problem_internal(
         let selected_constraint = Arc::new(SelectedResourceCapacity::new(tasks, 1));
         let constraint = builder.add_constraint(selected_constraint.clone());
         constraint_entities.insert(constraint, EntityRef::Participant(participant));
+        participant_collisions.insert(constraint);
         selected_capacity_constraints.push((constraint, selected_constraint));
     }
 
@@ -865,10 +850,8 @@ fn build_problem_internal(
         let ranges = load_bucket_ranges(problem, &expanded_activities);
         for rule in &problem.maximum_daily_loads {
             let tasks = load_tasks_for(
-                problem,
                 &expanded_activities,
                 &variables,
-                &fixed_resources,
                 &fixed_participants,
                 &selected_resources,
                 &selected_participants,
@@ -928,10 +911,8 @@ fn build_problem_internal(
         let ranges = load_bucket_ranges(problem, &expanded_activities);
         for rule in &problem.maximum_active_buckets {
             let tasks = load_tasks_for(
-                problem,
                 &expanded_activities,
                 &variables,
-                &fixed_resources,
                 &fixed_participants,
                 &selected_resources,
                 &selected_participants,
@@ -980,10 +961,9 @@ fn build_problem_internal(
         }
     }
 
-    // MinimumBreak: minimum distance between any two of an entity's deterministically assigned
-    // activities. Multi-candidate pools are not paired (a distance may only apply when the entity
-    // is selected for *both* activities, a condition the available primitives cannot express);
-    // requirements that force a single candidate do take part.
+    // MinimumBreak: minimum distance between any two of an entity's activities. Pairs the entity
+    // certainly has get one `MinimumDistance` each, which filters domains; pairs involving an
+    // activity it is only a candidate for count once it is selected (see `PairwiseDistance`).
     for rule in &problem.minimum_breaks {
         if rule.min_distance <= 0 {
             continue;
@@ -996,16 +976,39 @@ fn build_problem_internal(
             &selected_participants,
             rule.entity,
         );
+        let certain: Vec<VariableId> = activity_ids.iter().map(|id| variables[id].0).collect();
+        let selectable: Vec<(VariableId, VariableId)> = load_tasks_for(
+            &expanded_activities,
+            &variables,
+            &fixed_participants,
+            &selected_resources,
+            &selected_participants,
+            rule.entity,
+        )
+        .into_iter()
+        .filter(|task| !certain.contains(&task.start))
+        .filter_map(|task| Some((task.start, task.presence?)))
+        .collect();
         if let Some(penalty) = &rule.penalty {
             // One objective over all pairs, not one per pair: objectives are scanned on every
             // move, and an entity with n activities has n(n-1)/2 pairs.
-            let starts = activity_ids.iter().map(|id| variables[id].0).collect();
             add_penalty(
                 &mut builder,
                 penalty,
-                Arc::new(PairwiseDistance::new(starts, rule.min_distance)),
+                Arc::new(PairwiseDistance::new(
+                    certain,
+                    selectable,
+                    rule.min_distance,
+                )),
             );
             continue;
+        }
+        if !selectable.is_empty() {
+            let constraint = builder.add_constraint(Arc::new(
+                PairwiseDistance::new(certain, selectable, rule.min_distance)
+                    .without_certain_pairs(),
+            ));
+            constraint_entities.insert(constraint, rule.entity);
         }
         for (index, &first) in activity_ids.iter().enumerate() {
             for &second in &activity_ids[index + 1..] {
@@ -1024,8 +1027,10 @@ fn build_problem_internal(
             stability,
             &expanded_activities,
             &variables,
+            &fixed_participants,
             &selected_resources,
             &selected_participants,
+            &resource_capacities,
         );
     }
 
@@ -1090,10 +1095,8 @@ fn build_problem_internal(
     // Idle bounds: one entity's free time between its assignments, per bucket, summed.
     for rule in &problem.idle_bounds {
         let track = load_tasks_for(
-            problem,
             &expanded_activities,
             &variables,
-            &fixed_resources,
             &fixed_participants,
             &selected_resources,
             &selected_participants,
@@ -1117,10 +1120,8 @@ fn build_problem_internal(
     let day_ranges = load_bucket_ranges(problem, &expanded_activities);
     let tasks_for = |entity: EntityRef| {
         load_tasks_for(
-            problem,
             &expanded_activities,
             &variables,
-            &fixed_resources,
             &fixed_participants,
             &selected_resources,
             &selected_participants,
@@ -1223,12 +1224,14 @@ fn build_problem_internal(
         let companion = tasks_for(goal.companion);
         let joint: Vec<JointTask> = anchor
             .iter()
-            .filter_map(|task| {
-                let other = companion.iter().find(|other| other.start == task.start)?;
-                Some(JointTask {
-                    start: task.start,
-                    presences: task.presence.into_iter().chain(other.presence).collect(),
-                })
+            .flat_map(|task| {
+                companion
+                    .iter()
+                    .filter(|other| other.start == task.start)
+                    .map(|other| JointTask {
+                        start: task.start,
+                        presences: task.presence.into_iter().chain(other.presence).collect(),
+                    })
             })
             .collect();
         builder.add_scored_objective(
@@ -1393,9 +1396,10 @@ fn build_problem_internal(
             .activities
             .iter()
             .filter_map(|id| selected_participants.get(id))
-            .map(|candidates| {
-                candidates
+            .map(|slots| {
+                slots
                     .iter()
+                    .flatten()
                     .map(|&(participant, presence)| (participant, Some(presence)))
                     .collect()
             })
@@ -1451,10 +1455,8 @@ fn build_problem_internal(
 
     for goal in &problem.load_limit_goals {
         let tasks = load_tasks_for(
-            problem,
             &expanded_activities,
             &variables,
-            &fixed_resources,
             &fixed_participants,
             &selected_resources,
             &selected_participants,
@@ -1476,10 +1478,8 @@ fn build_problem_internal(
             continue;
         }
         let tasks = load_tasks_for(
-            problem,
             &expanded_activities,
             &variables,
-            &fixed_resources,
             &fixed_participants,
             &selected_resources,
             &selected_participants,
@@ -1513,8 +1513,9 @@ fn build_problem_internal(
         fixed_participants,
         selected_capacity_constraints,
         constraint_entities,
-        calendar_constraints,
+        participant_collisions,
         participant_conflict_severity: problem.participant_conflict_policy.severity(),
+        resource_capacities,
         resource_names: problem
             .resources
             .iter()
@@ -1564,45 +1565,18 @@ impl InternalCompiled {
                 assignment.insert(start, item.window.start);
                 assignment.insert(end, item.window.end);
             }
+            let Some(activity) = self.activities.get(&item.activity) else {
+                continue;
+            };
             if let Some(slots) = self.selected_resources.get(&item.activity) {
-                // `Assignment::resources` is a set: it says which resources the activity uses,
-                // not which requirement took which. Marking every presence whose resource
-                // appears there is wrong as soon as an activity holds two requirements over
-                // one pool — both would claim both instances, and the check then reports
-                // `ExactlyOne` and capacity violations on a perfectly good schedule. So the
-                // slots are matched against the named resources instead.
-                for &(_, presence) in slots.iter().flatten() {
-                    assignment.insert(presence, 0);
-                }
-                match match_slots_to_resources(slots, &item.resources) {
-                    Some(taken) => {
-                        for (slot, resource) in slots.iter().zip(taken) {
-                            for &(candidate, presence) in slot {
-                                if candidate == resource {
-                                    assignment.insert(presence, 1);
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        // No assignment of requirements to instances explains this solution.
-                        // Fall back to the naive projection rather than to silence: the
-                        // solution *is* wrong, and the constraints should be the ones to say
-                        // so, with their own messages.
-                        for &(resource, presence) in slots.iter().flatten() {
-                            assignment
-                                .insert(presence, i64::from(item.resources.contains(&resource)));
-                        }
-                    }
-                }
+                let named = item.resources.iter().copied();
+                SlotMatch::resources(activity, slots, named, &self.resource_capacities)
+                    .assign_presences(&mut assignment);
             }
-            if let Some(candidates) = self.selected_participants.get(&item.activity) {
-                for &(participant, presence) in candidates {
-                    assignment.insert(
-                        presence,
-                        i64::from(item.participants.contains(&participant)),
-                    );
-                }
+            if let Some(slots) = self.selected_participants.get(&item.activity) {
+                let named = item.participants.iter().copied();
+                SlotMatch::participants(activity, slots, named, &self.fixed_participants)
+                    .assign_presences(&mut assignment);
             }
         }
         assignment
@@ -1612,24 +1586,16 @@ impl InternalCompiled {
         let mut hard_violations = Vec::new();
         let mut warnings = Vec::new();
 
+        let mut assigned = BTreeSet::new();
         for assignment in &solution.assignments {
-            if !self.knows_activity(assignment.activity) {
-                hard_violations.push(Conflict {
-                    severity: ConflictSeverity::Blocking,
-                    constraint_name: "ActivityDomain".to_string(),
-                    involved: vec![assignment.activity],
-                    entity: Some(EntityRef::Activity(assignment.activity)),
-                    message: "solution refers to an activity that is not part of the problem"
-                        .to_string(),
-                });
+            hard_violations.extend(self.domain_conflicts(assignment));
+            if !assigned.insert(assignment.activity) {
+                hard_violations.push(domain_conflict(
+                    assignment.activity,
+                    "activity is assigned more than once".to_string(),
+                ));
             }
         }
-
-        let assigned = solution
-            .assignments
-            .iter()
-            .map(|assignment| assignment.activity)
-            .collect::<BTreeSet<_>>();
         hard_violations.extend(
             self.variables
                 .keys()
@@ -1669,6 +1635,63 @@ impl InternalCompiled {
             score: self.score_for(&assignment),
             score_components: self.score_components(&assignment),
         }
+    }
+
+    /// What is wrong with one assignment taken by itself, which no constraint sees: constraints
+    /// speak about the values of variables, not about the domains those values must come from nor
+    /// about entities the activity has without a choice.
+    ///
+    /// An assignment that lists no resources (or no participants) at all says nothing about them;
+    /// what the activity requires outright is then taken as given.
+    fn domain_conflicts(&self, assignment: &Assignment) -> Vec<Conflict> {
+        let id = assignment.activity;
+        let Some(activity) = self.activities.get(&id) else {
+            return vec![domain_conflict(
+                id,
+                "solution refers to an activity that is not part of the problem".to_string(),
+            )];
+        };
+        let mut conflicts = Vec::new();
+        if !activity.admits(assignment.window) {
+            conflicts.push(domain_conflict(
+                id,
+                "assigned window is outside the activity domain".to_string(),
+            ));
+        }
+        if !assignment.resources.is_empty() {
+            let required = self.fixed_resources.get(&id).into_iter().flatten();
+            let missing: BTreeSet<_> = required
+                .filter(|resource| !assignment.resources.contains(resource))
+                .collect();
+            conflicts.extend(missing.into_iter().map(|resource| {
+                domain_conflict(
+                    id,
+                    format!(
+                        "required resource {} is not assigned",
+                        self.resource_names[resource]
+                    ),
+                )
+            }));
+        }
+        if !assignment.participants.is_empty() {
+            let exact = self.fixed_participants.get(&id).into_iter().flatten();
+            let missing: BTreeSet<_> = activity
+                .participants()
+                .iter()
+                .chain(exact)
+                .filter(|participant| !assignment.participants.contains(participant))
+                .collect();
+            conflicts.extend(missing.into_iter().map(|participant| {
+                domain_conflict(
+                    id,
+                    format!(
+                        "required participant {} is not assigned",
+                        self.participant_names[participant]
+                    ),
+                )
+            }));
+        }
+        conflicts
     }
 
     pub(crate) fn score_for(&self, assignment: &UnifierAssignment) -> Score {
@@ -1754,11 +1777,8 @@ impl InternalCompiled {
 
     /// Whether `assignment` covers the model and breaks none of its hard constraints.
     ///
-    /// Deliberately judged on the search's own assignment rather than on the [`Solution`] handed
-    /// to callers: that projection and [`Self::assignment_map`] do not round-trip for a
-    /// participant an activity both names directly and offers as a choice — the projection lists
-    /// them either way, and mapping back then reads a chosen candidate where the search left
-    /// none. Checking the projection would reject perfectly good schedules over that.
+    /// Judged on the search's own assignment rather than on the [`Solution`] handed to callers:
+    /// it is what the search made its claim about, and it needs no mapping back.
     fn holds_hard_constraints(&self, assignment: &UnifierAssignment) -> bool {
         self.graph
             .variables()
@@ -1770,49 +1790,52 @@ impl InternalCompiled {
     }
 
     fn public_solution(&self, solution: unifier::Solution) -> Solution {
-        let mut assignments = self
-            .activities
-            .values()
-            .map(|activity| {
-                let (start, _) = self.variables[&activity.id()];
-                let start_value = solution.assignment[&start];
-                let mut assignment = Assignment::new(
-                    activity.id(),
-                    TimeWindow::new(
-                        start_value,
-                        start_value.saturating_add(duration_as_i64(activity.duration())),
-                    ),
-                );
-                if let Some(resources) = self.fixed_resources.get(&activity.id()) {
-                    assignment.resources.extend(resources);
-                }
-                if let Some(slots) = self.selected_resources.get(&activity.id()) {
+        let mut assignments =
+            self.activities
+                .values()
+                .map(|activity| {
+                    let (start, _) = self.variables[&activity.id()];
+                    let start_value = solution.assignment[&start];
+                    let mut assignment = Assignment::new(
+                        activity.id(),
+                        TimeWindow::new(
+                            start_value,
+                            start_value.saturating_add(duration_as_i64(activity.duration())),
+                        ),
+                    );
+                    if let Some(resources) = self.fixed_resources.get(&activity.id()) {
+                        assignment.resources.extend(resources);
+                    }
+                    if let Some(slots) = self.selected_resources.get(&activity.id()) {
+                        assignment
+                            .resources
+                            .extend(slots.iter().flatten().filter_map(|&(resource, presence)| {
+                                (solution.assignment.get(&presence) == Some(&1)).then_some(resource)
+                            }));
+                    }
+                    assignment.resources.sort_unstable();
+                    assignment.resources.dedup();
                     assignment
-                        .resources
-                        .extend(slots.iter().flatten().filter_map(|&(resource, presence)| {
-                            (solution.assignment.get(&presence) == Some(&1)).then_some(resource)
-                        }));
-                }
-                assignment.resources.sort_unstable();
-                assignment.resources.dedup();
-                assignment
-                    .participants
-                    .extend(activity.participants().iter().copied());
-                if let Some(participants) = self.fixed_participants.get(&activity.id()) {
-                    assignment.participants.extend(participants);
-                }
-                if let Some(candidates) = self.selected_participants.get(&activity.id()) {
-                    assignment.participants.extend(candidates.iter().filter_map(
-                        |&(participant, presence)| {
-                            (solution.assignment.get(&presence) == Some(&1)).then_some(participant)
-                        },
-                    ));
-                }
-                assignment.participants.sort_unstable();
-                assignment.participants.dedup();
-                assignment
-            })
-            .collect::<Vec<_>>();
+                        .participants
+                        .extend(activity.participants().iter().copied());
+                    if let Some(participants) = self.fixed_participants.get(&activity.id()) {
+                        assignment.participants.extend(participants);
+                    }
+                    if let Some(slots) = self.selected_participants.get(&activity.id()) {
+                        assignment
+                            .participants
+                            .extend(slots.iter().flatten().filter_map(
+                                |&(participant, presence)| {
+                                    (solution.assignment.get(&presence) == Some(&1))
+                                        .then_some(participant)
+                                },
+                            ));
+                    }
+                    assignment.participants.sort_unstable();
+                    assignment.participants.dedup();
+                    assignment
+                })
+                .collect::<Vec<_>>();
         assignments.sort_by_key(|assignment| assignment.activity);
         Solution {
             assignments,
@@ -1829,15 +1852,15 @@ impl InternalCompiled {
                     .constraint_entities
                     .get(&violation.constraint_id)
                     .copied();
-                let is_calendar = self.calendar_constraints.contains(&violation.constraint_id);
+                let is_collision = self
+                    .participant_collisions
+                    .contains(&violation.constraint_id);
                 let (severity, entity_name) = match entity {
                     Some(EntityRef::Participant(id)) => (
-                        // A violated availability is always blocking; only a collision follows
-                        // the caller's policy (see `calendar_constraints`).
-                        if is_calendar {
-                            ConflictSeverity::Blocking
-                        } else {
+                        if is_collision {
                             self.participant_conflict_severity
+                        } else {
+                            ConflictSeverity::Blocking
                         },
                         self.participant_names.get(&id).map(String::as_str),
                     ),
@@ -1866,6 +1889,17 @@ impl InternalCompiled {
                 }
             })
             .collect()
+    }
+}
+
+/// A blocking complaint about one assignment itself, not about a constraint between several.
+fn domain_conflict(activity: ActivityId, message: String) -> Conflict {
+    Conflict {
+        severity: ConflictSeverity::Blocking,
+        constraint_name: "ActivityDomain".to_string(),
+        involved: vec![activity],
+        entity: Some(EntityRef::Activity(activity)),
+        message,
     }
 }
 
@@ -1990,6 +2024,31 @@ fn validate_input(problem: &SchedulingProblem) -> Vec<String> {
             if resolve_requirement(problem, requirement).is_empty() {
                 errors.push(format!(
                     "activity {} has no matching resource for a requirement",
+                    activity.id()
+                ));
+            }
+        }
+        // Exact requirements are not filtered by capacity like flexible ones, and a resource with
+        // capacity 1 is compiled to a plain no-overlap that never looks at the units.
+        let mut exact_demand: BTreeMap<(ResourceId, &str), u32> = BTreeMap::new();
+        for requirement in activity.requirements() {
+            if let Some(resource) = requirement.exact_resource() {
+                let demand = exact_demand
+                    .entry((resource, requirement.dimension()))
+                    .or_default();
+                *demand = demand.saturating_add(requirement.units());
+            }
+        }
+        for ((id, dimension), demand) in exact_demand {
+            let Some(resource) = resource_ids.get(&id) else {
+                continue;
+            };
+            let capacity = resource.capacities().get(dimension).copied().unwrap_or(0);
+            // A resource with no capacity at all is already reported above.
+            if demand > capacity && resource.capacity() > 0 {
+                errors.push(format!(
+                    "activity {} requires {demand} {dimension} of resource {id}, which has \
+                     {capacity}",
                     activity.id()
                 ));
             }
@@ -2537,43 +2596,46 @@ impl Objective for RuleObjective {
 /// Attaches the baseline-stability preferences and frozen domains of a stable repair (plan 31,
 /// E0.2): each presence variable gets a `Strong` "stay at the baseline value" objective, and every
 /// frozen activity has its time and selection variables narrowed to the baseline values.
+#[allow(clippy::too_many_arguments)]
 fn apply_stability(
     builder: &mut ModelBuilder,
     stability: &StabilityBaseline,
     activities: &[Activity],
     variables: &BTreeMap<ActivityId, (VariableId, VariableId)>,
-    selected_resources: &BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>>,
-    selected_participants: &BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
+    fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
+    selected_resources: &Slots<ResourceId>,
+    selected_participants: &Slots<ParticipantId>,
+    resource_capacities: &BTreeMap<ResourceId, u32>,
 ) {
     for (activity, baseline) in &stability.assignments {
         let Some(&(start, end)) = variables.get(activity) else {
             continue;
         };
+        let model = activities
+            .iter()
+            .find(|candidate| candidate.id() == *activity)
+            .expect("compiled activity exists");
+        let mut selections: Vec<(VariableId, i64)> = Vec::new();
         if let Some(slots) = selected_resources.get(activity) {
-            for &(resource, presence) in slots.iter().flatten() {
-                builder.add_scored_objective(
-                    "stability",
-                    score_level(ScoreLevel::Strong),
-                    Arc::new(PresenceObjective::new(
-                        presence,
-                        i64::from(baseline.resources.contains(&resource)),
-                        stability.assignment_change_penalty,
-                    )),
-                );
-            }
+            let named = baseline.resources.iter().copied();
+            let taken = SlotMatch::resources(model, slots, named, resource_capacities).closest();
+            selections.extend(baseline_values(slots, &taken));
         }
-        if let Some(candidates) = selected_participants.get(activity) {
-            for &(participant, presence) in candidates {
-                builder.add_scored_objective(
-                    "stability",
-                    score_level(ScoreLevel::Strong),
-                    Arc::new(PresenceObjective::new(
-                        presence,
-                        i64::from(baseline.participants.contains(&participant)),
-                        stability.assignment_change_penalty,
-                    )),
-                );
-            }
+        if let Some(slots) = selected_participants.get(activity) {
+            let named = baseline.participants.iter().copied();
+            let taken = SlotMatch::participants(model, slots, named, fixed_participants).closest();
+            selections.extend(baseline_values(slots, &taken));
+        }
+        for &(presence, value) in &selections {
+            builder.add_scored_objective(
+                "stability",
+                score_level(ScoreLevel::Strong),
+                Arc::new(PresenceObjective::new(
+                    presence,
+                    value,
+                    stability.assignment_change_penalty,
+                )),
+            );
         }
         if !stability.frozen.contains(activity) {
             continue;
@@ -2583,26 +2645,27 @@ fn apply_stability(
             end,
             [baseline
                 .start
-                .saturating_add(duration_as_i64(duration_of(activities, *activity)))],
+                .saturating_add(duration_as_i64(model.duration()))],
         );
-        for &(resource, presence) in selected_resources
-            .get(activity)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            builder.add_allowed_values(
-                presence,
-                [i64::from(baseline.resources.contains(&resource))],
-            );
-        }
-        for &(participant, presence) in selected_participants.get(activity).into_iter().flatten() {
-            builder.add_allowed_values(
-                presence,
-                [i64::from(baseline.participants.contains(&participant))],
-            );
+        for (presence, value) in selections {
+            builder.add_allowed_values(presence, [value]);
         }
     }
+}
+
+/// The value each presence variable of `slots` has when slot `i` takes `taken[i]`.
+fn baseline_values<T: Copy + PartialEq>(
+    slots: &[Vec<(T, VariableId)>],
+    taken: &[Option<T>],
+) -> Vec<(VariableId, i64)> {
+    slots
+        .iter()
+        .zip(taken)
+        .flat_map(|(slot, taken)| {
+            slot.iter()
+                .map(move |&(candidate, presence)| (presence, i64::from(*taken == Some(candidate))))
+        })
+        .collect()
 }
 
 /// Penalises a presence variable that leaves its baseline value (plan 31, E0.2) — the
@@ -2987,27 +3050,44 @@ impl Constraint for SelectedResourceCapacity {
     }
 }
 
-/// One participant's presence variables, across the activities of a [`ParticipantChoiceGroup`],
-/// must all carry the same value (plan 33.1). Named so a violation reaches `check` and
-/// `evaluate_changes` under the stable key `ParticipantChoiceGroup` instead of a generic `Equal`.
+/// The activities of a [`ParticipantChoiceGroup`] agree on a participant (plan 33.1): each of the
+/// candidates they share is chosen by all of them or by none, and at least one is chosen. Named
+/// so a violation reaches `check` and `evaluate_changes` under the stable key
+/// `ParticipantChoiceGroup`.
+///
+/// The second half is what rules out a candidate only some of the activities have: with {1, 2} and
+/// {2, 3}, picking 1 and 3 treats the shared candidate 2 alike — neither chooses it.
 #[derive(Debug, Clone)]
 struct ParticipantChoiceGroupConstraint {
-    presences: Vec<VariableId>,
+    /// Shared candidate -> activity -> the presence variables standing for "this activity chooses
+    /// this candidate", one per slot offering it.
+    choices: Vec<Vec<Vec<VariableId>>>,
+    starts: Vec<VariableId>,
     scope: Vec<VariableId>,
 }
 
 impl ParticipantChoiceGroupConstraint {
-    /// `presences` are the candidate's presence variables; `scope` additionally carries the
-    /// member activities' time variables so a `check_incremental` after any move re-validates the
-    /// group's agreement instead of skipping a constraint whose presence variables did not move.
-    fn new(presences: Vec<VariableId>, scope: Vec<VariableId>) -> Self {
-        let mut presences = presences;
-        presences.sort_unstable();
-        presences.dedup();
-        let mut scope = scope;
+    fn new(choices: Vec<Vec<Vec<VariableId>>>, starts: Vec<VariableId>) -> Self {
+        let mut scope: Vec<VariableId> = choices.iter().flatten().flatten().copied().collect();
+        scope.extend(&starts);
         scope.sort_unstable();
         scope.dedup();
-        Self { presences, scope }
+        Self {
+            choices,
+            starts,
+            scope,
+        }
+    }
+
+    /// Whether an activity chooses a candidate; `None` while a slot is still undecided.
+    fn chosen(presences: &[VariableId], assignment: &HashMap<VariableId, i64>) -> Option<bool> {
+        if presences.iter().any(|var| assignment.get(var) == Some(&1)) {
+            return Some(true);
+        }
+        presences
+            .iter()
+            .all(|var| assignment.contains_key(var))
+            .then_some(false)
     }
 }
 
@@ -3021,48 +3101,78 @@ impl Constraint for ParticipantChoiceGroupConstraint {
     }
 
     fn is_satisfied(&self, assignment: &HashMap<VariableId, i64>) -> bool {
-        let mut values = self.presences.iter().filter_map(|var| assignment.get(var));
-        let Some(&first) = values.next() else {
-            return true;
-        };
-        values.all(|&value| value == first)
+        self.violations(assignment) == 0
+    }
+
+    /// One per candidate the activities treat differently, plus one if no shared candidate can be
+    /// everybody's choice any more.
+    fn violations(&self, assignment: &HashMap<VariableId, i64>) -> u32 {
+        let mut split = 0;
+        let mut agreeable = false;
+        for activities in &self.choices {
+            let chosen: Vec<Option<bool>> = activities
+                .iter()
+                .map(|presences| Self::chosen(presences, assignment))
+                .collect();
+            let refused = chosen.contains(&Some(false));
+            split += u32::from(refused && chosen.contains(&Some(true)));
+            agreeable |= !refused;
+        }
+        split + u32::from(!agreeable)
     }
 
     fn explain(&self, assignment: &UnifierAssignment) -> Option<Explanation> {
         (!self.is_satisfied(assignment)).then(|| Explanation {
             constraint_name: "ParticipantChoiceGroup",
-            involved: self.presences.clone(),
+            involved: self.starts.clone(),
             message: "the group's activities must choose the same participant".to_string(),
         })
     }
 
     fn propagate(&self, domains: &mut TrailedDomains) -> PropagationResult {
-        // Presence variables are 0/1. Equality means every domain must keep the common
-        // intersection: if one is fixed to 1 all others are too, and vice versa.
-        let mut all_zero = true;
-        let mut all_one = true;
-        for &var in &self.presences {
-            if let Some(domain) = domains.get(&var) {
-                all_zero &= domain.contains(0);
-                all_one &= domain.contains(1);
-            }
+        let selectable = |domains: &TrailedDomains, var: &VariableId| {
+            domains.get(var).is_some_and(|domain| domain.contains(1))
+        };
+        let certain = |domains: &TrailedDomains, var: &VariableId| {
+            domains
+                .get(var)
+                .is_some_and(|domain| domain.contains(1) && !domain.contains(0))
+        };
+        let possible: Vec<bool> = self
+            .choices
+            .iter()
+            .map(|activities| {
+                activities
+                    .iter()
+                    .all(|presences| presences.iter().any(|var| selectable(domains, var)))
+            })
+            .collect();
+        let only_one = possible.iter().filter(|&&possible| possible).count() == 1;
+        if !possible.contains(&true) {
+            return PropagationResult::Conflict;
         }
         let mut changed = false;
-        for &var in &self.presences {
-            if let Some(domain_changed) = domains.mutate(var, |domain| {
-                let mut modified = false;
-                if !all_zero {
-                    modified |= domain.remove(0);
+        for (activities, &possible) in self.choices.iter().zip(&possible) {
+            if !possible {
+                // Somebody cannot choose this candidate, so nobody may.
+                for &var in activities.iter().flatten() {
+                    changed |= domains.mutate(var, |domain| domain.remove(1)) == Some(true);
+                    if domains.get(&var).is_some_and(|domain| domain.is_empty()) {
+                        return PropagationResult::Conflict;
+                    }
                 }
-                if !all_one {
-                    modified |= domain.remove(1);
-                }
-                modified
-            }) {
-                changed |= domain_changed;
+                continue;
             }
-            if domains.get(&var).is_some_and(|domain| domain.is_empty()) {
-                return PropagationResult::Conflict;
+            let required = only_one || activities.iter().flatten().any(|var| certain(domains, var));
+            if !required {
+                continue;
+            }
+            // Everybody must choose this candidate; where one slot is left for it, it takes it.
+            for presences in activities {
+                let mut open = presences.iter().filter(|var| selectable(domains, var));
+                if let (Some(&var), None) = (open.next(), open.next()) {
+                    changed |= domains.mutate(var, |domain| domain.remove(0)) == Some(true);
+                }
             }
         }
         PropagationResult::Success { changed }
@@ -3112,15 +3222,12 @@ fn duration_as_i64(duration: u64) -> i64 {
 /// their tasks: fixed requirements unconditionally, flexible (alternative) candidates gated by
 /// their presence variable. Resource tasks weigh their requirement's units; participant tasks
 /// weigh 1.
-#[allow(clippy::too_many_arguments)]
 fn load_tasks_for(
-    problem: &SchedulingProblem,
     activities: &[Activity],
     variables: &BTreeMap<ActivityId, (VariableId, VariableId)>,
-    fixed_resources: &BTreeMap<ActivityId, Vec<ResourceId>>,
     fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
-    selected_resources: &BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>>,
-    selected_participants: &BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
+    selected_resources: &Slots<ResourceId>,
+    selected_participants: &Slots<ParticipantId>,
     entity: EntityRef,
 ) -> Vec<BucketedTask> {
     let mut tasks = Vec::new();
@@ -3131,46 +3238,33 @@ fn load_tasks_for(
         let duration = duration_as_i64(activity.duration());
         match entity {
             EntityRef::Resource(resource) => {
-                let units = i64::from(resource_units(problem, activity, resource));
-                if fixed_resources
-                    .get(&activity.id())
-                    .is_some_and(|resources| resources.contains(&resource))
-                {
-                    tasks.push(BucketedTask::new(start, duration, units));
-                } else if let Some(presence) =
-                    selected_resources.get(&activity.id()).and_then(|slots| {
-                        // The first requirement that can take this resource. A load rule asks
-                        // how much of it this activity may use, and with several requirements
-                        // over one pool the answer is "one of them might" — which presence
-                        // variable stands for that is not something this rule distinguishes.
-                        slots
-                            .iter()
-                            .flatten()
-                            .find(|(candidate, _)| *candidate == resource)
-                            .map(|(_, presence)| *presence)
-                    })
-                {
-                    tasks.push(BucketedTask::new(start, duration, units).with_presence(presence));
+                let exact = exact_units(activity, resource);
+                if exact > 0 {
+                    tasks.push(BucketedTask::new(start, duration, i64::from(exact)));
+                }
+                let slots = selected_resources.get(&activity.id()).into_iter().flatten();
+                for (slot, units) in slots.zip(slot_units(activity)) {
+                    tasks.extend(
+                        slot.iter()
+                            .filter(|(candidate, _)| *candidate == resource)
+                            .map(|&(_, presence)| {
+                                BucketedTask::new(start, duration, i64::from(units))
+                                    .with_presence(presence)
+                            }),
+                    );
                 }
             }
             EntityRef::Participant(participant) => {
-                let fixed = activity.participants().contains(&participant)
-                    || fixed_participants
-                        .get(&activity.id())
-                        .is_some_and(|participants| participants.contains(&participant));
-                if fixed {
+                if is_fixed_participant(activity, participant, fixed_participants) {
                     tasks.push(BucketedTask::new(start, duration, 1));
-                } else if let Some(presence) =
-                    selected_participants
-                        .get(&activity.id())
-                        .and_then(|candidates| {
-                            candidates
-                                .iter()
-                                .find(|(candidate, _)| *candidate == participant)
-                                .map(|(_, presence)| *presence)
-                        })
-                {
-                    tasks.push(BucketedTask::new(start, duration, 1).with_presence(presence));
+                } else {
+                    tasks.extend(
+                        presences_of(selected_participants, activity.id(), participant)
+                            .into_iter()
+                            .map(|presence| {
+                                BucketedTask::new(start, duration, 1).with_presence(presence)
+                            }),
+                    );
                 }
             }
             // Only the time preferences name an activity: its own occupancy (plan 69).
@@ -3184,27 +3278,88 @@ fn load_tasks_for(
     tasks
 }
 
-/// Returns the units `activity` demands of `resource` (1 if no matching requirement is found).
-fn resource_units(problem: &SchedulingProblem, activity: &Activity, resource: ResourceId) -> u32 {
+/// Parallel units `activity` takes of `resource` through exact requirements, all of them
+/// together; 0 if it names the resource in none.
+fn exact_units(activity: &Activity, resource: ResourceId) -> u32 {
     activity
         .requirements()
         .iter()
-        .find(|requirement| resolve_requirement(problem, requirement).contains(&resource))
-        .map_or(1, ResourceRequirement::units)
+        .filter(|requirement| requirement.exact_resource() == Some(resource))
+        .fold(0, |sum, requirement| {
+            sum.saturating_add(requirement.parallel_units())
+        })
+}
+
+/// The parallel units each of `activity`'s flexible resource requirements takes, in slot order.
+fn slot_units(activity: &Activity) -> impl Iterator<Item = u32> {
+    activity
+        .requirements()
+        .iter()
+        .filter(|requirement| requirement.exact_resource().is_none())
+        .map(ResourceRequirement::parallel_units)
+}
+
+/// Whether `participant` attends `activity` without being a choice: named directly, through a
+/// group, or by an exact requirement.
+fn is_fixed_participant(
+    activity: &Activity,
+    participant: ParticipantId,
+    fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
+) -> bool {
+    activity.participants().contains(&participant)
+        || fixed_participants
+            .get(&activity.id())
+            .is_some_and(|participants| participants.contains(&participant))
+}
+
+/// The presence variables standing for "`activity` takes `candidate`", one per slot offering it.
+fn presences_of<T: Copy + PartialEq>(
+    slots: &Slots<T>,
+    activity: ActivityId,
+    candidate: T,
+) -> Vec<VariableId> {
+    slots
+        .get(&activity)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|(other, _)| *other == candidate)
+        .map(|&(_, presence)| presence)
+        .collect()
+}
+
+/// The participants every activity of `group` could choose — the ones it can agree on.
+pub(crate) fn common_candidates(
+    group: &ParticipantChoiceGroup,
+    selected_participants: &Slots<ParticipantId>,
+) -> BTreeSet<ParticipantId> {
+    group
+        .activities
+        .iter()
+        .map(|activity| {
+            selected_participants
+                .get(activity)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|&(participant, _)| participant)
+                .collect::<BTreeSet<_>>()
+        })
+        .reduce(|common, candidates| common.intersection(&candidates).copied().collect())
+        .unwrap_or_default()
 }
 
 /// Returns the activities for which `entity` is deterministically assigned: either fixed outright
 /// (fixed resource/participant), or bound through a requirement whose candidate set the engine
 /// resolved to exactly that one entity — `exactly_one` then forces its presence, so the assignment
-/// holds for every solution. Multi-candidate pools are deliberately excluded: their distance would
-/// have to be conditional on the entity being selected for *both* activities, which
-/// [`unifier::MinimumDistance`] cannot express.
+/// holds for every solution. Activities the entity is only one of several candidates for are not
+/// listed: whether it has them is up to the search.
 fn entity_activity_ids(
     activities: &[Activity],
     fixed_resources: &BTreeMap<ActivityId, Vec<ResourceId>>,
     fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
-    selected_resources: &BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>>,
-    selected_participants: &BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
+    selected_resources: &Slots<ResourceId>,
+    selected_participants: &Slots<ParticipantId>,
     entity: EntityRef,
 ) -> Vec<ActivityId> {
     activities
@@ -3214,16 +3369,10 @@ fn entity_activity_ids(
                 fixed_resources
                     .get(&activity.id())
                     .is_some_and(|resources| resources.contains(&resource))
-                    || guaranteed_resource_candidate(
-                        selected_resources.get(&activity.id()),
-                        resource,
-                    )
+                    || guaranteed_candidate(selected_resources.get(&activity.id()), resource)
             }
             EntityRef::Participant(participant) => {
-                activity.participants().contains(&participant)
-                    || fixed_participants
-                        .get(&activity.id())
-                        .is_some_and(|participants| participants.contains(&participant))
+                is_fixed_participant(activity, participant, fixed_participants)
                     || guaranteed_candidate(selected_participants.get(&activity.id()), participant)
             }
             EntityRef::Activity(_) => false,
@@ -3232,67 +3381,177 @@ fn entity_activity_ids(
         .collect()
 }
 
-/// True when `candidates` is a single-entry selection list for `entity`: the requirement's
-/// exactly-one over that sole candidate forces the entity to be selected.
+/// True when *one* slot has `entity` as its only candidate: the requirement's exactly-one then
+/// forces the selection. The other slots' candidates say nothing about that one.
 fn guaranteed_candidate<T: Copy + PartialEq>(
-    candidates: Option<&Vec<(T, VariableId)>>,
+    slots: Option<&Vec<Vec<(T, VariableId)>>>,
     entity: T,
-) -> bool {
-    candidates.is_some_and(|candidates| candidates.len() == 1 && candidates[0].0 == entity)
-}
-
-/// The resource counterpart, over the per-requirement grouping: an activity is guaranteed to
-/// use `resource` as soon as *one* of its requirements has it as its only candidate. The other
-/// requirements' candidates say nothing about that one.
-fn guaranteed_resource_candidate(
-    slots: Option<&Vec<Vec<(ResourceId, VariableId)>>>,
-    resource: ResourceId,
 ) -> bool {
     slots.is_some_and(|slots| {
         slots
             .iter()
-            .any(|slot| slot.len() == 1 && slot[0].0 == resource)
+            .any(|slot| slot.len() == 1 && slot[0].0 == entity)
     })
 }
 
-/// Assigns each requirement slot one of the resources a [`Solution`] names for that activity,
-/// so a set of resources can be read back as "which requirement took which".
+/// Reads the entities a [`Solution`] names for one activity back as "which slot took which".
 ///
-/// Returns `None` when no such assignment exists — the solution then does not describe a
-/// schedule this model can produce, and the caller decides what to make of that. Plain
-/// backtracking: the slot count here is the number of requirements on one activity, which is
-/// a handful, and every slot is tried against at most that many resources.
-fn match_slots_to_resources(
-    slots: &[Vec<(ResourceId, VariableId)>],
-    resources: &[ResourceId],
-) -> Option<Vec<ResourceId>> {
-    fn assign(
-        slots: &[Vec<(ResourceId, VariableId)>],
-        resources: &[ResourceId],
-        used: &mut Vec<bool>,
-        taken: &mut Vec<ResourceId>,
-    ) -> bool {
-        let Some(slot) = slots.first() else {
-            return true;
-        };
-        for (index, &resource) in resources.iter().enumerate() {
-            if used[index] || !slot.iter().any(|&(candidate, _)| candidate == resource) {
+/// An `Assignment` lists resources and participants as sets: it does not say which requirement
+/// took which, nor which of them the activity has anyway. Marking every presence variable whose
+/// candidate appears there is wrong as soon as two slots share a pool, or a candidate is also
+/// fixed — the check would then report `ExactlyOne` and capacity violations on a perfectly good
+/// schedule.
+struct SlotMatch<'a, T> {
+    slots: &'a [Vec<(T, VariableId)>],
+    /// Units each slot takes of its candidate.
+    units: Vec<u32>,
+    /// Named candidates with the units the activity's fixed demand leaves of them.
+    free: BTreeMap<T, u32>,
+    /// Named candidates only a slot can account for, because nothing fixed does.
+    open: BTreeSet<T>,
+}
+
+impl<'a> SlotMatch<'a, ResourceId> {
+    fn resources(
+        activity: &Activity,
+        slots: &'a [Vec<(ResourceId, VariableId)>],
+        named: impl IntoIterator<Item = ResourceId>,
+        capacities: &BTreeMap<ResourceId, u32>,
+    ) -> Self {
+        Self::new(slots, slot_units(activity).collect(), named, |resource| {
+            let exact = exact_units(activity, resource);
+            let capacity = capacities.get(&resource).copied().unwrap_or(0);
+            (capacity.saturating_sub(exact), exact > 0)
+        })
+    }
+}
+
+impl<'a> SlotMatch<'a, ParticipantId> {
+    fn participants(
+        activity: &Activity,
+        slots: &'a [Vec<(ParticipantId, VariableId)>],
+        named: impl IntoIterator<Item = ParticipantId>,
+        fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
+    ) -> Self {
+        Self::new(slots, vec![1; slots.len()], named, |participant| {
+            let fixed = is_fixed_participant(activity, participant, fixed_participants);
+            (u32::from(!fixed), fixed)
+        })
+    }
+}
+
+impl<'a, T: Copy + Ord> SlotMatch<'a, T> {
+    /// `available` answers, per entity, the units left for the slots and whether the activity has
+    /// it anyway.
+    fn new(
+        slots: &'a [Vec<(T, VariableId)>],
+        units: Vec<u32>,
+        named: impl IntoIterator<Item = T>,
+        available: impl Fn(T) -> (u32, bool),
+    ) -> Self {
+        let mut free = BTreeMap::new();
+        let mut open = BTreeSet::new();
+        for entity in named {
+            if !slots.iter().flatten().any(|&(other, _)| other == entity) {
                 continue;
             }
-            used[index] = true;
-            taken.push(resource);
-            if assign(&slots[1..], resources, used, taken) {
+            let (left, fixed) = available(entity);
+            free.insert(entity, left);
+            if !fixed {
+                open.insert(entity);
+            }
+        }
+        Self {
+            slots,
+            units,
+            free,
+            open,
+        }
+    }
+
+    /// The candidate each slot takes, such that every named one is accounted for and none is
+    /// overbooked — or `None` if the named entities describe no schedule this model can produce.
+    ///
+    /// Plain backtracking: the slot count is the number of requirements on one activity, which is
+    /// a handful, and every slot is tried against at most that many named entities.
+    fn exact(&self) -> Option<Vec<T>> {
+        let mut taken = Vec::with_capacity(self.slots.len());
+        self.assign(&mut self.free.clone(), &mut self.open.clone(), &mut taken)
+            .then_some(taken)
+    }
+
+    fn assign(
+        &self,
+        free: &mut BTreeMap<T, u32>,
+        open: &mut BTreeSet<T>,
+        taken: &mut Vec<T>,
+    ) -> bool {
+        let index = taken.len();
+        if open.len() > self.slots.len() - index {
+            return false;
+        }
+        let Some(slot) = self.slots.get(index) else {
+            return true;
+        };
+        let units = self.units[index];
+        for &(candidate, _) in slot {
+            let Some(left) = free.get(&candidate).copied().filter(|&left| left >= units) else {
+                continue;
+            };
+            free.insert(candidate, left - units);
+            let covered = open.remove(&candidate);
+            taken.push(candidate);
+            if self.assign(free, open, taken) {
                 return true;
             }
             taken.pop();
-            used[index] = false;
+            if covered {
+                open.insert(candidate);
+            }
+            free.insert(candidate, left);
         }
         false
     }
 
-    let mut used = vec![false; resources.len()];
-    let mut taken = Vec::with_capacity(slots.len());
-    assign(slots, resources, &mut used, &mut taken).then_some(taken)
+    /// [`Self::exact`] where it exists; otherwise as many slots as possible get a named candidate
+    /// of their own, in slot order, and the rest get none — what a repair can still hold on to
+    /// when the baseline names somebody who is no longer a candidate.
+    fn closest(&self) -> Vec<Option<T>> {
+        if let Some(taken) = self.exact() {
+            return taken.into_iter().map(Some).collect();
+        }
+        let mut open = self.open.clone();
+        self.slots
+            .iter()
+            .map(|slot| {
+                let taken = slot
+                    .iter()
+                    .map(|&(candidate, _)| candidate)
+                    .find(|candidate| open.contains(candidate))?;
+                open.remove(&taken);
+                Some(taken)
+            })
+            .collect()
+    }
+
+    /// Writes [`Self::closest`] to the slots' presence variables.
+    ///
+    /// Without an exact match no choice of candidates explains the solution, and the constraints
+    /// should be the ones to say so: a slot nobody is left for stays empty, a named candidate no
+    /// slot is left for is marked in every slot offering it. Either breaks an exactly-one.
+    fn assign_presences(&self, assignment: &mut UnifierAssignment) {
+        let taken = self.closest();
+        let mut unplaced = self.open.clone();
+        for entity in taken.iter().flatten() {
+            unplaced.remove(entity);
+        }
+        for (slot, taken) in self.slots.iter().zip(taken) {
+            for &(candidate, presence) in slot {
+                let selected = taken == Some(candidate) || unplaced.contains(&candidate);
+                assignment.insert(presence, i64::from(selected));
+            }
+        }
+    }
 }
 
 /// Builds the half-open value ranges one load constraint is checked against. Delegates to
@@ -3365,8 +3624,8 @@ fn soft_goal_objective(
     variables: &BTreeMap<ActivityId, (VariableId, VariableId)>,
     fixed_resources: &BTreeMap<ActivityId, Vec<ResourceId>>,
     fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
-    selected_resources: &BTreeMap<ActivityId, Vec<Vec<(ResourceId, VariableId)>>>,
-    selected_participants: &BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
+    selected_resources: &Slots<ResourceId>,
+    selected_participants: &Slots<ParticipantId>,
 ) -> Arc<dyn Objective> {
     match goal.kind {
         SoftGoalKind::MinimizeParticipantIdle => {
@@ -3376,10 +3635,8 @@ fn soft_goal_objective(
                 .iter()
                 .map(|participant| {
                     load_tasks_for(
-                        problem,
                         activities,
                         variables,
-                        fixed_resources,
                         fixed_participants,
                         selected_resources,
                         selected_participants,
@@ -3399,23 +3656,25 @@ fn soft_goal_objective(
                     let members = group_member_participants(group.id, &memberships);
                     activities
                         .iter()
-                        .filter(|activity| {
-                            members.iter().any(|member| {
-                                participant_is_assigned(
-                                    activity,
-                                    *member,
-                                    fixed_participants,
-                                    selected_participants,
-                                )
-                            })
-                        })
-                        .filter_map(|activity| {
-                            let (start, _) = variables.get(&activity.id()).copied()?;
-                            Some(BucketedTask::new(
-                                start,
+                        .flat_map(|activity| {
+                            let task = BucketedTask::new(
+                                variables[&activity.id()].0,
                                 duration_as_i64(activity.duration()),
                                 1,
-                            ))
+                            );
+                            if members.iter().any(|&member| {
+                                is_fixed_participant(activity, member, fixed_participants)
+                            }) {
+                                return vec![task];
+                            }
+                            // The group is busy as soon as one of its members is chosen.
+                            members
+                                .iter()
+                                .flat_map(|&member| {
+                                    presences_of(selected_participants, activity.id(), member)
+                                })
+                                .map(|presence| task.with_presence(presence))
+                                .collect()
                         })
                         .collect()
                 })
@@ -3492,13 +3751,13 @@ fn soft_optimistic_bound(weight: i64) -> i64 {
     if weight < 0 { i64::MAX } else { 0 }
 }
 
-/// The bucket a value falls in, per the half-open [`BucketRange`]s produced by
-/// [`load_bucket_ranges`].
+/// The concrete bucket window a value falls in, as its index in the half-open [`BucketRange`]s
+/// produced by [`load_bucket_ranges`]. Not [`BucketRange::bucket`], which repeats every cycle:
+/// Monday of week A and Monday of week B are two days, and the time between them is not a gap.
 fn bucket_of(ranges: &[BucketRange], value: i64) -> Option<usize> {
     ranges
         .iter()
-        .find(|range| range.start <= value && value < range.end)
-        .map(|range| range.bucket)
+        .position(|range| range.start <= value && value < range.end)
 }
 
 /// Total free time between consecutive occupied intervals of one track inside each bucket. Only
@@ -4181,21 +4440,6 @@ fn collect_group_participants(
         }
     }
     visiting.remove(&group);
-}
-
-/// Whether `participant` is deterministically assigned to `activity`: fixed outright, or bound
-/// through a single-candidate requirement. Mirrors [`entity_activity_ids`]' participant branch.
-fn participant_is_assigned(
-    activity: &Activity,
-    participant: ParticipantId,
-    fixed_participants: &BTreeMap<ActivityId, Vec<ParticipantId>>,
-    selected_participants: &BTreeMap<ActivityId, Vec<(ParticipantId, VariableId)>>,
-) -> bool {
-    activity.participants().contains(&participant)
-        || fixed_participants
-            .get(&activity.id())
-            .is_some_and(|participants| participants.contains(&participant))
-        || guaranteed_candidate(selected_participants.get(&activity.id()), participant)
 }
 
 #[cfg(test)]

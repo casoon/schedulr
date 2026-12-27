@@ -42,6 +42,10 @@ let conflicts = state.check_feasibility(&proposal); // Vec<Conflict>, empty if i
 let id = state.commit(proposal)?;                   // Result<ActivityId, Vec<Conflict>>
 ```
 
+A requirement can also name a pool (`from_pool`), a type or a list of candidates. The proposal then
+fits if one of the matching resources is free, and `commit` books that one: `assignment(id)` lists
+it under `resources`. If none is free, the conflicts of every candidate are reported.
+
 `check_feasibility` builds a model of only the committed activities that share a resource or a
 participant with the proposal and evaluates the constraints touching the proposal. No solver
 search runs.
@@ -67,12 +71,14 @@ people *cannot* be in two places at once passes
 
 - **Move:** build a proposal for the new window and call `excluding(id)`. The activity's own
   earlier booking is then ignored, so it does not conflict with itself. Committing replaces the
-  activity under the same id.
+  activity under the same id. A resource booked from a pool stays the same if it is still free.
 - **Change participants:** `proposal_for(id)` returns the committed activity as a proposal that
   already excludes itself; add participants with `add_participant` and commit it.
 - **Cancel:** `cancel(id)` removes the activity and returns it with its assignment.
 
-`activity(id)`, `assignment(id)`, `len()` and `is_empty()` read the current state.
+`activity(id)`, `assignment(id)`, `len()` and `is_empty()` read the current state. The assignment
+holds the window, the booked resources and the participants. Booked resources are fixed: another
+proposal never moves an earlier booking to a different room of its pool.
 
 ## A full session
 

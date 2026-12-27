@@ -4,9 +4,11 @@
 //! detection path.
 
 use schedulr::{
-    Activity, ActivityId, Assignment, ChangeRequest, CompiledProblem, EntityRef, Participant,
+    Activity, ActivityId, Assignment, ChangeRequest, CompiledProblem, DayRule, DayRuleKind,
+    DayTemplate, EntityRef, MaximumActiveBuckets, MinimumBreak, Participant,
     ParticipantConflictPolicy, ParticipantId, ParticipantPool, ParticipantPoolId,
-    ParticipantRequirement, SchedulingProblem, Score, Solution, TimeWindow, compile,
+    ParticipantRequirement, ScheduleTemplate, SchedulingProblem, Score, SlotTemplate, Solution,
+    TimeWindow, compile,
 };
 
 /// Two lessons of one person, no resource in the way — the participant is the *only* possible
@@ -190,4 +192,73 @@ fn a_person_selected_from_a_pool_is_governed_by_the_same_policy() {
             .iter()
             .any(|conflict| conflict.entity == Some(EntityRef::Participant(ParticipantId(1))))
     );
+}
+
+/// The policy is about being in two places at once. A hard rule about one person's day is as
+/// binding under the default policy as any other hard rule — the solver keeps it either way.
+#[test]
+fn a_hard_rule_about_a_person_blocks_under_the_default_policy() {
+    let person = ParticipantId(1);
+    let day = |offset: i64| {
+        (0..4).fold(DayTemplate::new(offset), |day, slot| {
+            day.with_slot(SlotTemplate::new(format!("{offset}-{slot}"), slot, 1))
+        })
+    };
+    let problem = || {
+        SchedulingProblem::new(
+            vec![],
+            vec![Participant::new(person, "Alex")],
+            vec![
+                Activity::new(ActivityId(1), "Maths 10A", TimeWindow::new(0, 8), 1)
+                    .with_participant(person),
+                Activity::new(ActivityId(2), "German 10B", TimeWindow::new(0, 8), 1)
+                    .with_participant_requirement(
+                        ParticipantRequirement::matching().with_candidate(person),
+                    ),
+            ],
+        )
+        .with_schedule_template(ScheduleTemplate::new(8).with_day(day(0)).with_day(day(4)))
+    };
+    let at = |first: i64, second: i64| Solution {
+        assignments: [(1, first), (2, second)]
+            .map(|(id, start)| {
+                Assignment::new(ActivityId(id), TimeWindow::new(start, start + 1))
+                    .with_participant(person)
+            })
+            .to_vec(),
+        score: Score::default(),
+        score_components: Vec::new(),
+    };
+    let span = DayRule::new(
+        EntityRef::Participant(person),
+        DayRuleKind::MaximumSpan { limit: 2 },
+    );
+    let cases = [
+        (problem().with_day_rule(span), at(0, 3), "MaximumDailySpan"),
+        (
+            problem().with_maximum_active_buckets(MaximumActiveBuckets::for_participant(person, 1)),
+            at(0, 4),
+            "MaximumActiveBuckets",
+        ),
+        (
+            problem().with_minimum_break(MinimumBreak::for_participant(person, 3)),
+            at(0, 1),
+            "MinimumDistance",
+        ),
+    ];
+    for (problem, solution, rule) in cases {
+        let compiled = compile(&problem).unwrap();
+        let check = compiled.check(&solution);
+        assert!(!check.is_feasible, "{rule}: {:?}", check.warnings);
+        assert_eq!(check.hard_violations[0].constraint_name, rule);
+        assert!(check.warnings.is_empty());
+        // Being double-booked stays the warning the policy says it is.
+        assert!(
+            compiled
+                .check(&at(0, 0))
+                .warnings
+                .iter()
+                .any(|conflict| { conflict.entity == Some(EntityRef::Participant(person)) })
+        );
+    }
 }

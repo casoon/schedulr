@@ -345,7 +345,14 @@ impl ResourceRequirement {
         }
     }
 
+    /// Requires `resource` to offer at least `units` of a named capacity dimension — a size, such
+    /// as 20 seats of a room (see [`Resource::with_capacity_dimension`]). `compile` refuses a
+    /// resource that is smaller or lacks the dimension.
+    ///
+    /// Only [`DEFAULT_CAPACITY_DIMENSION`] is shared between simultaneous activities; for any
+    /// other dimension the activity occupies one parallel unit of the resource, whatever its size.
     pub fn for_dimension(resource: ResourceId, dimension: impl Into<String>, units: u32) -> Self {
+        let dimension = dimension.into();
         Self {
             resource: Some(resource),
             resource_type: None,
@@ -353,8 +360,8 @@ impl ResourceRequirement {
             candidates: BTreeSet::new(),
             required_features: BTreeSet::new(),
             minimum_capacity: units,
-            minimum_capacity_dimension: DEFAULT_CAPACITY_DIMENSION.to_string(),
-            dimension: dimension.into(),
+            minimum_capacity_dimension: dimension.clone(),
+            dimension,
             units,
             attributes: BTreeMap::new(),
         }
@@ -459,6 +466,16 @@ impl ResourceRequirement {
 
     pub const fn units(&self) -> u32 {
         self.units
+    }
+
+    /// Units of [`DEFAULT_CAPACITY_DIMENSION`] the activity occupies while it runs: a size in
+    /// another dimension is a property the resource must have, not something activities share.
+    pub(crate) fn parallel_units(&self) -> u32 {
+        if self.dimension == DEFAULT_CAPACITY_DIMENSION {
+            self.units
+        } else {
+            1
+        }
     }
 
     pub fn attributes(&self) -> &BTreeMap<String, String> {
@@ -606,6 +623,13 @@ impl Activity {
 
     pub fn requirements(&self) -> &[ResourceRequirement] {
         &self.requirements
+    }
+
+    /// Whether `window` has this activity's duration and lies inside its allowed window.
+    pub(crate) fn admits(&self, window: TimeWindow) -> bool {
+        window.duration() == Some(self.duration)
+            && window.start >= self.allowed_window.start
+            && window.end <= self.allowed_window.end
     }
 }
 
@@ -1161,7 +1185,9 @@ pub fn bucket_windows(
 }
 
 /// All activities in the group choose the **same** participant for their candidate requirement
-/// (plan 33.1).
+/// (plan 33.1). A candidate only some of them have is therefore never chosen. Where activities have
+/// several candidate requirements, this holds for the candidates all of them share: at least one
+/// is chosen, and each is chosen by all activities or by none.
 ///
 /// This is the engine primitive behind "one teacher per course": a course expanded into several
 /// activities (its terms, and one instance per cycle week) must not be split across different

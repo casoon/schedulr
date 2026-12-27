@@ -12,7 +12,7 @@
 //! not be placed lies somewhere. The repair in `unifier` (`LocalSearchSolver::repair_from`) builds
 //! on it, and only the result of the repair goes through the usual check.
 
-use crate::batch::{InternalCompiled, load_bucket_ranges};
+use crate::batch::{InternalCompiled, common_candidates, load_bucket_ranges};
 use crate::model::{
     ActivityId, ActivityRelation, EntityRef, ParticipantId, ResourceId, SchedulingProblem,
 };
@@ -49,7 +49,8 @@ struct Placement {
     start: i64,
     /// The chosen resource per requirement slot.
     resources: Vec<ResourceId>,
-    participant: Option<ParticipantId>,
+    /// The chosen participant per requirement slot.
+    participants: Vec<ParticipantId>,
 }
 
 /// Deterministic randomness, the same generator as in `unifier` — one seed, one result.
@@ -174,6 +175,11 @@ impl InternalCompiled {
             .enumerate()
             .flat_map(|(index, group)| group.activities.iter().map(move |&id| (id, index)))
             .collect();
+        let group_candidates: Vec<BTreeSet<ParticipantId>> = problem
+            .participant_choice_groups
+            .iter()
+            .map(|group| common_candidates(group, &self.selected_participants))
+            .collect();
         // Two blocks of the same group that touch read as one longer block. Avoiding that is
         // only right where no allowed shape requires a block longer than the activities
         // themselves — otherwise exactly that merging is required.
@@ -272,6 +278,7 @@ impl InternalCompiled {
                         &Rules {
                             capacities: &capacities,
                             choice_group: &choice_group,
+                            group_candidates: &group_candidates,
                             pattern_group: &pattern_group,
                             start_limits: &start_limits,
                             active_limits: &active_limits,
@@ -287,6 +294,7 @@ impl InternalCompiled {
                         &Rules {
                             capacities: &capacities,
                             choice_group: &choice_group,
+                            group_candidates: &group_candidates,
                             pattern_group: &pattern_group,
                             start_limits: &start_limits,
                             active_limits: &active_limits,
@@ -426,6 +434,7 @@ impl InternalCompiled {
         let Rules {
             capacities,
             choice_group,
+            group_candidates,
             pattern_group,
             start_limits,
             active_limits,
@@ -512,18 +521,25 @@ impl InternalCompiled {
                     .push(bucket);
                 resources.push(resource);
             }
-            let mut participant = None;
-            if let Some(candidates) = self.selected_participants.get(&activity) {
-                let decided = choice_group
-                    .get(&activity)
-                    .and_then(|group| state.chosen.get(group));
-                let mut options: Vec<ParticipantId> = match decided {
-                    Some(&chosen) => vec![chosen],
-                    None => candidates
-                        .iter()
-                        .map(|&(participant, _)| participant)
-                        .collect(),
-                };
+            let mut participants = Vec::new();
+            // Whom a choice group may still pick: what it settled on, before that everyone all its
+            // activities could take.
+            let agreed = choice_group
+                .get(&activity)
+                .map(|group| state.chosen.get(group).unwrap_or(&group_candidates[*group]));
+            for slot in self
+                .selected_participants
+                .get(&activity)
+                .into_iter()
+                .flatten()
+            {
+                let mut options: Vec<ParticipantId> =
+                    slot.iter().map(|&(participant, _)| participant).collect();
+                if let Some(agreed) = agreed
+                    && options.iter().any(|option| agreed.contains(option))
+                {
+                    options.retain(|option| agreed.contains(option));
+                }
                 rng.mix(&mut options);
                 options.sort_by_key(|option| state.load.get(option).copied().unwrap_or(0));
                 let picked = options.into_iter().find(|&option| {
@@ -537,14 +553,14 @@ impl InternalCompiled {
                     .entry(Holder::Participant(picked))
                     .or_default()
                     .push(bucket);
-                participant = Some(picked);
+                participants.push(picked);
             }
             result.push((
                 activity,
                 Placement {
                     start,
                     resources,
-                    participant,
+                    participants,
                 },
             ));
         }
@@ -559,6 +575,7 @@ impl InternalCompiled {
     ) {
         let Rules {
             choice_group,
+            group_candidates,
             pattern_group,
             start_limits,
             active_limits,
@@ -571,7 +588,12 @@ impl InternalCompiled {
             let bucket = bucket_of(buckets, start);
             let mut holders = self.fixed_holders(activity);
             holders.extend(placement.resources.iter().map(|&r| Holder::Resource(r)));
-            holders.extend(placement.participant.map(Holder::Participant));
+            holders.extend(
+                placement
+                    .participants
+                    .iter()
+                    .map(|&p| Holder::Participant(p)),
+            );
             for &holder in &holders {
                 if active_limits.contains_key(&holder) {
                     state.active.entry(holder).or_default().insert(bucket);
@@ -583,14 +605,21 @@ impl InternalCompiled {
             for &resource in &placement.resources {
                 state.occupancy.take(Holder::Resource(resource), start, end);
             }
-            if let Some(participant) = placement.participant {
+            for &participant in &placement.participants {
                 state
                     .occupancy
                     .take(Holder::Participant(participant), start, end);
                 *state.load.entry(participant).or_default() += duration;
-                if let Some(&group) = choice_group.get(&activity) {
-                    state.chosen.entry(group).or_insert(participant);
-                }
+            }
+            if let Some(&group) = choice_group.get(&activity) {
+                state.chosen.entry(group).or_insert_with(|| {
+                    placement
+                        .participants
+                        .iter()
+                        .copied()
+                        .filter(|participant| group_candidates[group].contains(participant))
+                        .collect()
+                });
             }
             for &(rule, _) in start_limits.get(&activity).into_iter().flatten() {
                 *state
@@ -620,10 +649,13 @@ impl InternalCompiled {
                 .flatten()
                 .filter_map(|slot| slot.first().map(|&(resource, _)| resource))
                 .collect(),
-            participant: self
+            participants: self
                 .selected_participants
                 .get(&activity)
-                .and_then(|candidates| candidates.first().map(|&(participant, _)| participant)),
+                .into_iter()
+                .flatten()
+                .filter_map(|slot| slot.first().map(|&(participant, _)| participant))
+                .collect(),
         }
     }
 
@@ -652,14 +684,15 @@ impl InternalCompiled {
                     assignment.insert(presence, i64::from(resource == *chosen));
                 }
             }
-            if let Some(chosen) = placement.participant {
-                for &(participant, presence) in self
-                    .selected_participants
-                    .get(activity)
-                    .into_iter()
-                    .flatten()
-                {
-                    assignment.insert(presence, i64::from(participant == chosen));
+            for (slot, chosen) in self
+                .selected_participants
+                .get(activity)
+                .into_iter()
+                .flatten()
+                .zip(&placement.participants)
+            {
+                for &(participant, presence) in slot {
+                    assignment.insert(presence, i64::from(participant == *chosen));
                 }
             }
         }
@@ -677,8 +710,8 @@ struct Attempt {
     starts: HashMap<(usize, usize), u64>,
     /// Per holder with a bucket limit, the buckets in which it is already active.
     active: HashMap<Holder, BTreeSet<usize>>,
-    /// The chosen participant per choice group.
-    chosen: HashMap<usize, ParticipantId>,
+    /// Whom each choice group settled on: the shared candidates its first placed activity took.
+    chosen: HashMap<usize, BTreeSet<ParticipantId>>,
     /// Occupied time per selectable participant, so that the choice spreads out.
     load: HashMap<ParticipantId, i64>,
     placements: BTreeMap<ActivityId, Placement>,
@@ -690,6 +723,8 @@ struct Attempt {
 struct Rules<'a> {
     capacities: &'a HashMap<ResourceId, u16>,
     choice_group: &'a HashMap<ActivityId, usize>,
+    /// Per choice group, the participants all its activities could take.
+    group_candidates: &'a [BTreeSet<ParticipantId>],
     pattern_group: &'a HashMap<ActivityId, usize>,
     start_limits: &'a HashMap<ActivityId, Vec<(usize, u64)>>,
     active_limits: &'a HashMap<Holder, usize>,
@@ -701,4 +736,58 @@ fn bucket_of(buckets: &[BucketRange], value: i64) -> usize {
         .iter()
         .find(|range| range.start <= value && value < range.end)
         .map_or(usize::MAX, |range| range.bucket)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Activity, ActivityId, Participant, ParticipantChoiceGroup, ParticipantId,
+        ParticipantRequirement, SchedulingProblem, TimeWindow, compile,
+    };
+
+    /// The placement fills every participant requirement of an activity, and a choice group picks
+    /// somebody all its activities could take — here 2 and one of 4, 5 for each of three.
+    #[test]
+    fn a_placement_fills_every_participant_slot_and_keeps_groups_together() {
+        let from = |candidates: &[u64]| {
+            candidates
+                .iter()
+                .fold(ParticipantRequirement::matching(), |requirement, &id| {
+                    requirement.with_candidate(ParticipantId(id))
+                })
+        };
+        let activity = |id: u64, first: &[u64]| {
+            Activity::new(ActivityId(id), format!("a{id}"), TimeWindow::new(0, 3), 1)
+                .with_participant_requirement(from(first))
+                .with_participant_requirement(from(&[4, 5]))
+        };
+        let ids = [1, 2, 3].map(ActivityId);
+        let problem = SchedulingProblem::new(
+            vec![],
+            (1..=5)
+                .map(|id| Participant::new(ParticipantId(id), format!("p{id}")))
+                .collect(),
+            vec![
+                activity(1, &[1, 2]),
+                activity(2, &[2, 3]),
+                activity(3, &[1, 2, 3]),
+            ],
+        )
+        .with_participant_choice_group(ParticipantChoiceGroup::new(ids.to_vec()));
+        let internal = compile(&problem).unwrap().internal;
+
+        let start = internal.greedy_start(&problem, None).expect("placeable");
+        let assignment: Vec<_> = start.iter().map(|(&var, &value)| (var, value)).collect();
+        let violations = internal
+            .graph
+            .check_incremental(&Default::default(), &assignment);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert!(
+            internal
+                .graph
+                .variables()
+                .keys()
+                .all(|variable| start.contains_key(variable))
+        );
+    }
 }

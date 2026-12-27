@@ -64,7 +64,8 @@ cost. Use the soft form when "as few long days as possible" is what you mean.
 `MinimumBreak` measures between start values. For a real free gap after a one-hour activity, add
 the hour: a 30-minute break after a 60-minute session is `min_distance: 90` in minutes. Unlike a
 `BreakTemplate`, which blocks a fixed window of the calendar, it constrains the relative placement
-of one entity's activities.
+of one entity's activities. It applies to every activity the entity ends up with, whether named there
+or chosen from several candidates.
 
 `MaximumActiveBuckets` leaves the choice of free days to the search; to fix *which* day is free,
 block it with `with_blocked_window` (see [Calendars and availability](../calendars/)).

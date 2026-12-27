@@ -7,9 +7,9 @@
 
 use schedulr::{
     AcademicPeriod, Activity, ActivityId, DayTemplate, GroupMembership, Participant,
-    ParticipantGroup, ParticipantGroupId, ParticipantId, Resource, ResourceId, ResourceRequirement,
-    ScheduleTemplate, SchedulingProblem, ScoreComponent, ScoreLevel, SlotTemplate, SoftGoal,
-    SoftGoalKind, Solution, TimeWindow, compile,
+    ParticipantGroup, ParticipantGroupId, ParticipantId, ParticipantRequirement, Resource,
+    ResourceId, ResourceRequirement, ScheduleTemplate, SchedulingProblem, ScoreComponent,
+    ScoreLevel, SlotTemplate, SoftGoal, SoftGoalKind, Solution, TimeWindow, compile,
 };
 use std::collections::BTreeSet;
 
@@ -411,4 +411,90 @@ fn spread_activity_over_days_moves_occurrences_into_different_buckets() {
         "the goal must spread the two occurrences across days"
     );
     assert_eq!(component(&solution, category).value, 0);
+}
+
+/// A bucket is a concrete day: the same day one cycle later is another one. Nobody waits from one
+/// week to the next, and two lessons a week apart are not on the same day.
+#[test]
+fn the_same_day_of_the_next_cycle_is_another_day() {
+    let person = Participant::new(ParticipantId(1), "P");
+    let group = ParticipantGroupId(1);
+    let lesson = |id: u64, start: i64| {
+        Activity::new(
+            ActivityId(id),
+            "lesson",
+            TimeWindow::new(start, start + 1),
+            1,
+        )
+        .with_participant(person.id())
+    };
+    let value = |kind: SoftGoalKind, starts: [i64; 2]| {
+        let problem = SchedulingProblem::new(
+            vec![],
+            vec![person.clone()],
+            vec![lesson(1, starts[0]), lesson(2, starts[1])],
+        )
+        .with_participant_group(ParticipantGroup::new(group, "G"))
+        .with_group_membership(GroupMembership::participant(group, person.id()))
+        .with_calendar(period(0, 20), two_day_template())
+        .with_soft_goal(SoftGoal::new("goal", ScoreLevel::Weak, 1, kind));
+        let solution = compile(&problem).unwrap().solve().solution.unwrap();
+        component(&solution, "goal").value
+    };
+    for (kind, same_day) in [
+        (SoftGoalKind::MinimizeParticipantIdle, -2),
+        (SoftGoalKind::MinimizeGroupIdle, -2),
+        (SoftGoalKind::SpreadActivityOverDays, -1),
+    ] {
+        assert_eq!(value(kind, [0, 3]), same_day, "{kind:?} within a day");
+        assert_eq!(value(kind, [0, 13]), 0, "{kind:?} across two cycles");
+    }
+}
+
+/// A group is busy while any of its members is — also one the solver picks. The chosen member's
+/// lesson in the middle fills the gap between the two outer ones.
+#[test]
+fn group_idle_counts_a_chosen_member() {
+    let group = ParticipantGroupId(1);
+    let lesson = |id: u64, start: i64| {
+        Activity::new(
+            ActivityId(id),
+            format!("lesson {id}"),
+            TimeWindow::new(start, start + 1),
+            1,
+        )
+    };
+    let member = ParticipantId(1);
+    let outsider = ParticipantId(3);
+    let problem = SchedulingProblem::new(
+        vec![],
+        (1..=3)
+            .map(|id| Participant::new(ParticipantId(id), format!("P{id}")))
+            .collect(),
+        vec![
+            lesson(1, 0).with_participant(member),
+            lesson(2, 1).with_participant_requirement(
+                ParticipantRequirement::matching()
+                    .with_candidate(ParticipantId(2))
+                    .with_candidate(outsider),
+            ),
+            lesson(3, 2).with_participant(member),
+        ],
+    )
+    .with_participant_group(ParticipantGroup::new(group, "G"))
+    .with_group_membership(GroupMembership::participant(group, member))
+    .with_group_membership(GroupMembership::participant(group, ParticipantId(2)))
+    .with_soft_goal(SoftGoal::new(
+        "group idle",
+        ScoreLevel::Weak,
+        1,
+        SoftGoalKind::MinimizeGroupIdle,
+    ));
+    let compiled = compile(&problem).unwrap();
+    let mut solution = compiled.solve().solution.unwrap();
+    assert_eq!(component(&solution, "group idle").value, 0);
+    assert_eq!(solution.assignments[1].participants, vec![ParticipantId(2)]);
+
+    solution.assignments[1].participants = vec![outsider];
+    assert_eq!(compiled.check(&solution).score.weak, -1);
 }
