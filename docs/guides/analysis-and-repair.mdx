@@ -14,7 +14,7 @@ that satisfies the hard constraints; without score rules or goals that is the wh
 
 | `SolveStrategy` | After construction |
 | --- | --- |
-| `ConstructThenPortfolio` (default) | unifier's four-worker portfolio (backtracking, local search, LNS, branch and bound) improves the schedule for the remaining budget |
+| `ConstructThenPortfolio` (default) | unifier's four-worker portfolio (backtracking, local search, LNS, branch and bound) and a fifth worker that moves tied activities as one improve the schedule for the remaining budget |
 | `ConstructThenOptimize` | branch and bound improves it; repeatable from run to run |
 | `OptimizeOnly` | no construction phase, one branch-and-bound run over the whole budget |
 
@@ -169,8 +169,14 @@ activity was added) and tries to keep the baseline:
   repair cannot silently swap people or rooms elsewhere in the plan;
 - activities listed in `frozen` are pinned entirely (time, participants, resources) to their
   baseline values;
-- a large neighbourhood search (LNS) starts from the baseline, repeatedly frees a fraction of the
-  activities and re-solves them, until `time_limit` or the `cancellation` token stops it.
+- two searches run side by side until `time_limit` or the `cancellation` token stops them, and the
+  better result counts. One moves activities tied by `SameStart` or `FixedOffset` as one and lets
+  others make room; it starts from the baseline several times and keeps the closest schedule. The
+  other is a large neighbourhood search (LNS) that repeatedly frees a fraction of the activities
+  and re-solves them;
+- an activity the baseline leaves out, or has at a time that is no longer allowed, is placed anew;
+  the rest of the baseline stays the starting point. Over a horizon of more than 20,000 time units
+  only the LNS runs.
 
 ```rust
 use schedulr::{ActivityId, RepairOptions};

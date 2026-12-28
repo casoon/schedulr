@@ -8,8 +8,8 @@
 
 use schedulr::{
     Activity, ActivityId, ActivityRelation, ActivityRelationConstraint, Assignment, Participant,
-    ParticipantId, RepairOptions, Resource, ResourceId, ResourceRequirement, SchedulingProblem,
-    Solution, SolveOptions, TimeWindow, compile,
+    ParticipantId, RepairOptions, RepairOutcome, Resource, ResourceId, ResourceRequirement,
+    SchedulingProblem, Solution, SolveOptions, TimeWindow, compile,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -319,4 +319,80 @@ fn a_closed_room_is_left_and_the_rest_stays() {
         moved <= displaced * 2,
         "{moved} moved in time for {displaced} in the closed room"
     );
+}
+
+/// Two weeks in minutes: ten people with six one-hour activities each, every one in one of two
+/// rooms at the same hour of the day. The first activity may start at `earliest` or later.
+fn minutes(earliest: i64) -> (SchedulingProblem, Solution) {
+    const HORIZON: i64 = 14 * 24 * 60;
+    let resources = (1..=2)
+        .map(|id| Resource::new(ResourceId(id), format!("room{id}"), 5).with_type("room"))
+        .collect();
+    let participants = (1..=10)
+        .map(|id| Participant::new(ParticipantId(id), format!("p{id}")))
+        .collect();
+    let mut activities: Vec<Activity> = Vec::new();
+    let mut assignments = Vec::new();
+    for person in 1..=10u64 {
+        for day in 0..6 {
+            let id = ActivityId(person * 10 + day);
+            let start = (day as i64 + 2) * 24 * 60 + 9 * 60;
+            let from = if activities.is_empty() { earliest } else { 0 };
+            activities.push(
+                Activity::new(id, format!("a{}", id.0), TimeWindow::new(from, HORIZON), 60)
+                    .with_participant(ParticipantId(person))
+                    .with_requirement(ResourceRequirement::matching("room", 1)),
+            );
+            assignments.push(
+                Assignment::new(id, TimeWindow::new(start, start + 60))
+                    .with_resource(ResourceId(1 + person % 2)),
+            );
+        }
+    }
+    let baseline = Solution {
+        assignments,
+        score: Default::default(),
+        score_components: Vec::new(),
+    };
+    (
+        SchedulingProblem::new(resources, participants, activities),
+        baseline,
+    )
+}
+
+/// Repairs `baseline` and returns how many of its activities have another start afterwards.
+fn moved_in_minutes(problem: &SchedulingProblem, baseline: &Solution) -> usize {
+    let compiled = compile(problem).expect("compiles");
+    let repaired = compiled.repair_with_outcome(
+        baseline,
+        &RepairOptions {
+            time_limit: Duration::from_secs(2),
+            ..RepairOptions::default()
+        },
+    );
+    assert_eq!(repaired.outcome, RepairOutcome::Repaired);
+    let solution = repaired.result.solution.expect("there is plenty of room");
+    assert!(compiled.check(&solution).is_feasible);
+    let after = starts(&solution);
+    starts(baseline)
+        .iter()
+        .filter(|(activity, start)| after[activity] != **start)
+        .count()
+}
+
+/// The horizon is too long for the placement by units. A gap in the baseline must not cost the
+/// rest of it there either: what is reported as a repair is one.
+#[test]
+fn a_gap_in_a_baseline_over_a_long_horizon_costs_nothing_else() {
+    let (problem, mut baseline) = minutes(0);
+    baseline.assignments.remove(17);
+    assert_eq!(moved_in_minutes(&problem, &baseline), 0);
+}
+
+/// The same for a start that is no longer allowed: only that activity moves.
+#[test]
+fn a_start_no_longer_allowed_over_a_long_horizon_moves_nothing_else() {
+    let (_, baseline) = minutes(0);
+    let (problem, _) = minutes(baseline.assignments[0].window.start + 60);
+    assert_eq!(moved_in_minutes(&problem, &baseline), 1);
 }

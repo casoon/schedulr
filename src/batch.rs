@@ -5,6 +5,7 @@ use crate::bucket_rules::{
     JointPresenceObjective, JointTask, LoadLimitObjective, Proximity, RoomChangeObjective,
     RoomOptions, RoomTask, Track,
 };
+use crate::construct::Placer;
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
     CompileError, Conflict, ConflictSeverity, DayRuleKind, EntityRef, GroupMember, IdleBounds,
@@ -15,6 +16,7 @@ use crate::model::{
     bucket_windows,
 };
 use crate::pairwise_distance::PairwiseDistance;
+use crate::unit_search::{Stop, UnitSearch};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,8 +78,9 @@ pub enum SolveStrategy {
     ///
     /// The default, because a tree search alone plateaus where a repair-based one does not: on
     /// the reference instances this both reached schedules [`Self::ConstructThenOptimize`] never
-    /// found in the same budget and roughly tripled the quality of the ones it did find. It
-    /// costs four threads and four copies of the model.
+    /// found in the same budget and roughly tripled the quality of the ones it did find. A fifth
+    /// worker moves activities tied by `SameStart` or `FixedOffset` as one, which none of the four
+    /// does. It costs five threads and as many copies of the model.
     ///
     /// Which of several equally good schedules comes back depends on how the workers happen to
     /// be scheduled, so two runs over the same problem can return different arrangements of the
@@ -102,6 +105,13 @@ const CONSTRUCTION_BUDGET_DIVISOR: u32 = 2;
 /// The share of the construction phase the greedy placement uses at most before the repair takes
 /// over. One attempt costs milliseconds; the limit only kicks in on very large models.
 const GREEDY_BUDGET_DIVISOR: u32 = 10;
+
+/// The share of the construction phase after which making room for what the placement left over
+/// gives way to the repair.
+const UNIT_BUDGET_DIVISOR: u32 = 2;
+
+/// Where the randomness of the unit search starts; one seed, one sequence of steps.
+pub(crate) const UNIT_SEED: u64 = 0x5eed_c0de;
 
 /// The share of the construction phase the tree search gets up front — enough to solve or refute
 /// a small model, too little to use up the time on a large one.
@@ -130,7 +140,7 @@ pub(crate) struct InternalCompiled {
     pub(crate) graph: ValidatedGraph,
     pub(crate) activities: BTreeMap<ActivityId, Activity>,
     pub(crate) variables: BTreeMap<ActivityId, (VariableId, VariableId)>,
-    activity_by_variable: HashMap<VariableId, ActivityId>,
+    pub(crate) activity_by_variable: HashMap<VariableId, ActivityId>,
     /// Per activity, one entry per *requirement slot*, each holding that slot's candidate
     /// resources with the presence variable standing for "this slot takes this resource".
     ///
@@ -251,15 +261,25 @@ impl CompiledProblem {
                 .map(|limit| limit.saturating_sub(construction_statistics.elapsed)),
             options,
         );
+        let incumbent = SharedIncumbent::new();
         if let Some(solution) = &construction.solution {
-            let incumbent = SharedIncumbent::new();
             incumbent.offer(&solution.assignment, solution.score);
-            optimizer_options.shared_incumbent = Some(incumbent);
+            optimizer_options.shared_incumbent = Some(incumbent.clone());
         }
 
         let optimized = match options.strategy {
             SolveStrategy::ConstructThenPortfolio => {
-                ParallelSolver::new().solve(graph, &optimizer_options)
+                let start = construction
+                    .reached()
+                    .map(|solution| solution.assignment.clone());
+                let placer = start
+                    .and_then(|start| Some((self.internal.placer(&self.problem, None)?, start)));
+                self.internal.alongside(
+                    placer.as_ref(),
+                    &optimizer_options,
+                    &incumbent,
+                    |options| ParallelSolver::new().solve(graph, options),
+                )
             }
             _ => BranchAndBoundSolver::new().solve(graph, &optimizer_options),
         };
@@ -322,12 +342,18 @@ impl CompiledProblem {
             return tree;
         }
         let remaining = limit.saturating_sub(started.elapsed());
-        // At most a tenth of the remainder for placing; the repair gets whatever is left.
-        let deadline = Instant::now() + remaining / GREEDY_BUDGET_DIVISOR;
-        let Some(start) = self.internal.greedy_start(&self.problem, Some(deadline)) else {
+        let Some(placer) = self.internal.placer(&self.problem, None) else {
             return BacktrackingSolver::new()
                 .solve(graph, &solver_options(Some(remaining), options));
         };
+        let placing = Instant::now();
+        let attempts = placer.plain_attempts(Some(placing + remaining / GREEDY_BUDGET_DIVISOR));
+        let mut search = UnitSearch::new(&placer, attempts, UNIT_SEED);
+        search.complete(&Stop {
+            deadline: Some(placing + remaining / UNIT_BUDGET_DIVISOR),
+            cancellation: options.cancellation_token.as_ref(),
+        });
+        let start = search.into_values();
         let mut repaired = LocalSearchSolver::default().repair_from(
             graph,
             &start,
@@ -1531,6 +1557,49 @@ fn build_problem_internal(
 }
 
 impl InternalCompiled {
+    /// Runs `solver` and, next to it, the unit search from the given values; the better of the two
+    /// results counts. The searches in `unifier` move one variable at a time and so never move
+    /// activities that are tied together.
+    pub(crate) fn alongside(
+        &self,
+        units: Option<&(Placer<'_>, UnifierAssignment)>,
+        options: &SolverOptions,
+        incumbent: &SharedIncumbent,
+        solver: impl FnOnce(&SolverOptions) -> SolveOutcome,
+    ) -> SolveOutcome {
+        let Some((placer, start)) = units else {
+            return solver(options);
+        };
+        let done = CancellationToken::new();
+        let deadline = options.time_limit.map(|limit| Instant::now() + limit);
+        let mut outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let stop = Stop {
+                    deadline,
+                    cancellation: Some(&done),
+                };
+                let mut search = UnitSearch::new(placer, placer.split(start), UNIT_SEED);
+                if search.complete(&stop) {
+                    search.improve(&stop, incumbent);
+                }
+            });
+            let outcome = solver(options);
+            done.cancel();
+            outcome
+        });
+        if let Some((assignment, score)) = incumbent.best()
+            && outcome
+                .solution
+                .as_ref()
+                .is_none_or(|held| score > held.score)
+        {
+            outcome.solution = Some(unifier::Solution { assignment, score });
+            outcome.status = UnifierSolveStatus::Feasible;
+            outcome.best_effort = None;
+        }
+        outcome
+    }
+
     pub(crate) fn variables_for(&self, activity: ActivityId) -> (VariableId, VariableId) {
         self.variables[&activity]
     }
@@ -3215,7 +3284,7 @@ fn abort_reason(reason: UnifierAbortReason) -> AbortReason {
     }
 }
 
-fn duration_as_i64(duration: u64) -> i64 {
+pub(crate) fn duration_as_i64(duration: u64) -> i64 {
     i64::try_from(duration).unwrap_or(i64::MAX)
 }
 

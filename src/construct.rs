@@ -9,10 +9,11 @@
 //!
 //! The result is a **starting assignment**, not a result. It need not satisfy every hard rule —
 //! it does not know minimum distances, daily loads and no-overlap relations, and whatever could
-//! not be placed lies somewhere. The repair in `unifier` (`LocalSearchSolver::repair_from`) builds
-//! on it, and only the result of the repair goes through the usual check.
+//! not be placed lies somewhere. [`crate::unit_search`] makes room for that and improves the
+//! result; whatever it leaves over goes to the repair in `unifier`
+//! (`LocalSearchSolver::repair_from`), and only the result goes through the usual check.
 
-use crate::batch::{InternalCompiled, common_candidates, load_bucket_ranges};
+use crate::batch::{InternalCompiled, Slots, common_candidates, load_bucket_ranges};
 use crate::model::{
     ActivityId, ActivityRelation, Assignment, DayRuleKind, EntityRef, ParticipantId, ResourceId,
     SchedulingProblem, Solution, TimeWindow,
@@ -26,44 +27,42 @@ use unifier::{BucketRange, PropagationEngine, TrailedDomains, VariableId};
 /// next one — the order learns, the randomness spreads.
 const ATTEMPTS: u32 = 60;
 
-/// How often an attempt may push placed units out to make room, and how many starts it tries for it
-/// per unit.
-const MAX_EVICTION_STEPS: usize = 400;
-const EVICTION_OPTIONS: usize = 8;
-
 /// Above this horizon length the construction gives up: one occupancy array per holder would be
 /// too large, and such fine time grids are not what it is built for.
 const MAX_HORIZON: i64 = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Holder {
+pub(crate) enum Holder {
     Participant(ParticipantId),
     Resource(ResourceId),
 }
 
 /// Activities whose starts are rigidly tied together (same start, fixed offset) are placed as
 /// one unit: `offset` is the distance to the anchor's start.
-struct Unit {
-    members: Vec<(ActivityId, i64)>,
+pub(crate) struct Unit {
+    pub(crate) members: Vec<(ActivityId, i64)>,
     /// The anchor starts at which every member gets an allowed start.
-    starts: Vec<i64>,
+    pub(crate) starts: Vec<i64>,
 }
 
+/// Activities with where and with what they go.
+pub(crate) type Placements = Vec<(ActivityId, Placement)>;
+
 /// What the placement decided for an activity.
-#[derive(Clone)]
-struct Placement {
-    start: i64,
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub(crate) start: i64,
     /// The chosen resource per requirement slot.
-    resources: Vec<ResourceId>,
+    pub(crate) resources: Vec<ResourceId>,
     /// The chosen participant per requirement slot.
-    participants: Vec<ParticipantId>,
+    pub(crate) participants: Vec<ParticipantId>,
 }
 
 /// Deterministic randomness, the same generator as in `unifier` — one seed, one result.
-struct Lcg(u64);
+pub(crate) struct Lcg(pub(crate) u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -71,7 +70,7 @@ impl Lcg {
         self.0 >> 11
     }
 
-    fn mix<T>(&mut self, items: &mut [T]) {
+    pub(crate) fn mix<T>(&mut self, items: &mut [T]) {
         for index in (1..items.len()).rev() {
             let other = (self.next() as usize) % (index + 1);
             items.swap(index, other);
@@ -83,7 +82,7 @@ impl Lcg {
 struct Occupancy {
     origin: i64,
     length: usize,
-    counts: HashMap<Holder, Vec<u16>>,
+    counts: HashMap<Holder, Vec<u32>>,
 }
 
 impl Occupancy {
@@ -101,7 +100,7 @@ impl Occupancy {
         from..to
     }
 
-    fn free(&self, holder: Holder, capacity: u16, start: i64, end: i64) -> bool {
+    fn free(&self, holder: Holder, capacity: u32, start: i64, end: i64) -> bool {
         match self.counts.get(&holder) {
             None => capacity > 0,
             Some(slots) => slots[self.range(start, end)]
@@ -115,33 +114,31 @@ impl Occupancy {
         let length = self.length;
         let slots = self.counts.entry(holder).or_insert_with(|| vec![0; length]);
         for count in &mut slots[range] {
-            *count = count.saturating_add(1);
+            *count += 1;
+        }
+    }
+
+    /// Takes back one [`Self::take`] with the same arguments.
+    fn give_back(&mut self, holder: Holder, start: i64, end: i64) {
+        let range = self.range(start, end);
+        if let Some(slots) = self.counts.get_mut(&holder) {
+            for count in &mut slots[range] {
+                *count -= 1;
+            }
         }
     }
 }
 
 impl InternalCompiled {
-    /// A complete starting assignment of all start, end and selection variables that places the
-    /// activities with as few conflicts as possible — or `None` where the construction does not
-    /// apply (empty domain after propagation, horizon too long, no activities).
-    pub(crate) fn greedy_start(
-        &self,
-        problem: &SchedulingProblem,
-        deadline: Option<Instant>,
-    ) -> Option<HashMap<VariableId, i64>> {
-        self.greedy_start_from(problem, None, deadline)
-    }
-
-    /// Like [`Self::greedy_start`], but around a baseline: what the problem still allows stays
-    /// exactly where it is, clashes included, and only the rest is placed — activities the
-    /// baseline does not name, and activities it puts where they may no longer be. Activities
-    /// tied to one of those move along with it.
-    pub(crate) fn greedy_start_from(
-        &self,
-        problem: &SchedulingProblem,
-        baseline: Option<&Solution>,
-        deadline: Option<Instant>,
-    ) -> Option<HashMap<VariableId, i64>> {
+    /// Everything placing activities as units needs, or `None` where it does not apply (empty
+    /// domain after propagation, horizon too long, no activities).
+    ///
+    /// With a `baseline`, what it says about an activity is tried first.
+    pub(crate) fn placer<'a>(
+        &'a self,
+        problem: &'a SchedulingProblem,
+        baseline: Option<&'a Solution>,
+    ) -> Option<Placer<'a>> {
         if self.activities.is_empty() {
             return None;
         }
@@ -205,38 +202,10 @@ impl InternalCompiled {
             }))
             .filter(|(_, (starts, windows))| !starts.is_empty() || !windows.is_empty())
             .collect();
-        let mut held =
-            baseline.map_or_else(BTreeMap::new, |baseline| self.held(baseline, &domains));
-        held.retain(|&activity, placement| {
-            let end = placement.start + self.length(activity);
-            self.holders(activity, placement)
-                .into_iter()
-                .all(|holder| is_open(&closed, holder, placement.start, end))
-        });
-        // A unit stays only as a whole, with its members at the distances the relations ask for.
-        let (kept, open): (Vec<usize>, Vec<usize>) = (0..units.len()).partition(|&index| {
-            let mut anchors = units[index]
-                .members
-                .iter()
-                .map(|(id, offset)| held.get(id).map(|placement| placement.start - offset));
-            let first = anchors.next().flatten();
-            first.is_some() && anchors.all(|anchor| anchor == first)
-        });
-        let kept: Vec<(ActivityId, Placement)> = kept
-            .iter()
-            .flat_map(|&index| &units[index].members)
-            .map(|(id, _)| (*id, held[id].clone()))
-            .collect();
-        let frame = (origin, length);
-        let capacities: HashMap<ResourceId, u16> = problem
+        let capacities: HashMap<ResourceId, u32> = problem
             .resources
             .iter()
-            .map(|resource| {
-                (
-                    resource.id(),
-                    u16::try_from(resource.capacity()).unwrap_or(u16::MAX),
-                )
-            })
+            .map(|resource| (resource.id(), resource.capacity()))
             .collect();
         let choice_group: HashMap<ActivityId, usize> = problem
             .participant_choice_groups
@@ -333,399 +302,42 @@ impl InternalCompiled {
                 }));
         }
 
-        // Tightest unit first: little start choice, many members, long duration.
-        let mut order = open;
-        let mut rng = Lcg(0x5eed_c0de);
-        rng.mix(&mut order);
-        order.sort_by_key(|&index| {
-            let unit = &units[index];
-            let duration: u64 = unit
-                .members
-                .iter()
-                .map(|(id, _)| self.activities[id].duration())
-                .sum();
-            (
-                unit.starts.len(),
-                std::cmp::Reverse(unit.members.len()),
-                std::cmp::Reverse(duration),
-            )
-        });
-
-        let rules = Rules {
-            capacities: &capacities,
-            choice_group: &choice_group,
-            group_candidates: &group_candidates,
-            pattern_group: &pattern_group,
-            start_limits: &start_limits,
-            active_limits: &active_limits,
-            buckets: &buckets,
-            breaks: &breaks,
-            closed: &closed,
-            known: &known,
-        };
-        if baseline.is_some() {
-            return Some(self.place_around(&units, &kept, &order, &rules, frame, deadline));
-        }
-        // Half the time for plain attempts, the rest for making room for what they leave over.
-        let now = Instant::now();
-        let halfway = deadline.map(|deadline| now + deadline.saturating_duration_since(now) / 2);
-        let mut best: Option<(Vec<usize>, BTreeMap<ActivityId, Placement>)> = None;
-        for attempt in 0..ATTEMPTS {
-            if attempt > 0 && halfway.is_some_and(|halfway| Instant::now() >= halfway) {
-                break;
-            }
-            let mut rng = Lcg(0x5eed_c0de ^ u64::from(attempt).wrapping_mul(0x9e37_79b9));
-            let mut state = Attempt::new(frame);
-            let mut failed: Vec<usize> = Vec::new();
-            for &index in &order {
-                let unit = &units[index];
-                let mut starts = unit.starts.clone();
-                rng.mix(&mut starts);
-                let placed = starts
-                    .iter()
-                    .find_map(|&anchor| self.try_place(unit, anchor, &state, &rules, &mut rng));
-                match placed {
-                    Some(placements) => self.commit(placements, &mut state, &rules),
-                    None => {
-                        failed.push(index);
-                        // Put it somewhere, but do not occupy: the repair moves it, and the
-                        // remaining units are not displaced by it.
-                        let anchor = starts[0];
-                        for &(activity, offset) in &unit.members {
-                            let placement =
-                                self.fallback_placement(activity, anchor + offset, &known);
-                            state.placements.insert(activity, placement);
-                        }
-                    }
-                }
-            }
-            let first_failure = failed.first().copied();
-            if best
-                .as_ref()
-                .is_none_or(|(held, _)| failed.len() < held.len())
-            {
-                best = Some((failed, state.placements));
-            }
-            let Some(failed) = first_failure else {
-                break;
-            };
-            order.retain(|&index| index != failed);
-            order.insert(0, failed);
-        }
-
-        let (failed, placements) = best?;
-        if failed.is_empty() {
-            return Some(self.to_assignment(&placements));
-        }
-        let left_over: HashSet<ActivityId> = failed
-            .iter()
-            .flat_map(|&index| &units[index].members)
-            .map(|&(id, _)| id)
+        // Per slot the candidates the domains still allow.
+        let resources = open_candidates(&self.selected_resources, &domains);
+        let participants = open_candidates(&self.selected_participants, &domains);
+        let fixed = self
+            .activities
+            .keys()
+            .map(|&activity| (activity, self.fixed_holders(activity)))
             .collect();
-        let placed: Vec<(ActivityId, Placement)> = placements
-            .into_iter()
-            .filter(|(id, _)| !left_over.contains(id))
-            .collect();
-        Some(self.place_around(&units, &placed, &failed, &rules, frame, deadline))
-    }
-
-    /// Places the `open` units around the `kept` placements. Where nothing is free, a unit takes the
-    /// place of others and those are placed again — the chain a full plan needs, in whole units.
-    /// Of several attempts the one with the fewest violations wins, then the fewest moves.
-    fn place_around(
-        &self,
-        units: &[Unit],
-        kept: &[(ActivityId, Placement)],
-        open: &[usize],
-        rules: &Rules<'_>,
-        frame: (i64, usize),
-        deadline: Option<Instant>,
-    ) -> HashMap<VariableId, i64> {
-        let unit_of: HashMap<ActivityId, usize> = units
+        let unit_of = units
             .iter()
             .enumerate()
             .flat_map(|(index, unit)| unit.members.iter().map(move |&(id, _)| (id, index)))
             .collect();
-        let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        let attempts = if open.is_empty() { 1 } else { ATTEMPTS };
-        let mut best: Option<((usize, usize), HashMap<VariableId, i64>)> = None;
-        for attempt in 0..attempts {
-            if attempt > 0 && late() {
-                break;
-            }
-            let mut rng = Lcg(0x5eed_c0de ^ u64::from(attempt).wrapping_mul(0x9e37_79b9));
-            let mut state = Attempt::new(frame);
-            self.commit(kept.to_vec(), &mut state, rules);
-            let mut pending: VecDeque<usize> = open.iter().copied().collect();
-            let mut evicted = vec![0usize; units.len()];
-            let mut unplaced = Vec::new();
-            let mut steps = 0;
-            while let Some(index) = pending.pop_front() {
-                let unit = &units[index];
-                let mut starts = unit.starts.clone();
-                rng.mix(&mut starts);
-                // Where the baseline has the unit comes first; it may only lack a resource.
-                starts.sort_by_key(|&anchor| !rules.is_known_start(unit, anchor));
-                if let Some(placements) = starts
-                    .iter()
-                    .find_map(|&anchor| self.try_place(unit, anchor, &state, rules, &mut rng))
-                {
-                    self.commit(placements, &mut state, rules);
-                    continue;
-                }
-                steps += 1;
-                if steps > MAX_EVICTION_STEPS || late() {
-                    unplaced.push((index, starts[0]));
-                    continue;
-                }
-                let mut options: Vec<(usize, i64, BTreeSet<usize>)> = starts
-                    .iter()
-                    .filter_map(|&anchor| {
-                        let blockers = self.blockers(unit, anchor, &state, rules, &unit_of);
-                        let movable = blockers.iter().all(|&other| units[other].starts.len() > 1);
-                        // Who was pushed out before costs more, so two units do not trade places
-                        // forever.
-                        let cost = blockers
-                            .iter()
-                            .map(|&other| units[other].members.len() * (1 + evicted[other]))
-                            .sum();
-                        (movable && !blockers.is_empty()).then_some((cost, anchor, blockers))
-                    })
-                    .collect();
-                options.sort_by_key(|&(cost, _, _)| cost);
-                let fallback = options.first().map_or(starts[0], |&(_, anchor, _)| anchor);
-                let taken =
-                    options
-                        .into_iter()
-                        .take(EVICTION_OPTIONS)
-                        .find_map(|(_, anchor, blockers)| {
-                            let mut without = Attempt::new(frame);
-                            let staying = state
-                                .placements
-                                .iter()
-                                .filter(|(id, _)| !blockers.contains(&unit_of[*id]))
-                                .map(|(&id, placement)| (id, placement.clone()))
-                                .collect();
-                            self.commit(staying, &mut without, rules);
-                            let placements =
-                                self.try_place(unit, anchor, &without, rules, &mut rng)?;
-                            self.commit(placements, &mut without, rules);
-                            Some((without, blockers))
-                        });
-                let Some((without, blockers)) = taken else {
-                    unplaced.push((index, fallback));
-                    continue;
-                };
-                state = without;
-                for other in blockers {
-                    evicted[other] += 1;
-                    pending.push_back(other);
-                }
-            }
-            for (index, anchor) in unplaced {
-                for &(activity, offset) in &units[index].members {
-                    let placement = self.fallback_placement(activity, anchor + offset, rules.known);
-                    state.placements.insert(activity, placement);
-                }
-            }
-            let moved = state
-                .placements
-                .iter()
-                .filter(|(id, placement)| {
-                    rules
-                        .known
-                        .get(id)
-                        .is_some_and(|known| known.window.start != placement.start)
-                })
-                .count();
-            let assignment = self.to_assignment(&state.placements);
-            let proposed: Vec<(VariableId, i64)> = assignment
-                .iter()
-                .map(|(&variable, &value)| (variable, value))
-                .collect();
-            let violations = self
-                .graph
-                .check_incremental(&HashMap::new(), &proposed)
-                .len();
-            if best
-                .as_ref()
-                .is_none_or(|(held, _)| (violations, moved) < *held)
-            {
-                best = Some(((violations, moved), assignment));
-            }
-            if matches!(best, Some(((0, 0), _))) {
-                break;
-            }
-        }
-        best.expect("the first attempt always runs").1
-    }
-
-    /// The units that hold what `unit` needs at `anchor`.
-    fn blockers(
-        &self,
-        unit: &Unit,
-        anchor: i64,
-        state: &Attempt,
-        rules: &Rules<'_>,
-        unit_of: &HashMap<ActivityId, usize>,
-    ) -> BTreeSet<usize> {
-        let mut blockers = BTreeSet::new();
-        for &(activity, offset) in &unit.members {
-            let start = anchor + offset;
-            let end = start + self.length(activity);
-            let is_free = |holder: Holder| {
-                state
-                    .occupancy
-                    .free(holder, rules.capacity(holder), start, end)
-            };
-            let mut needed: Vec<Holder> = self
-                .fixed_holders(activity)
-                .into_iter()
-                .filter(|&holder| !is_free(holder))
-                .collect();
-            let known = rules.known.get(&activity);
-            // A slot with a free candidate asks nobody to leave; otherwise the baseline's choice
-            // is the one to clear, unless it is not available then. Where no candidate is,
-            // nobody's leaving helps.
-            for slot in self.selected_resources.get(&activity).into_iter().flatten() {
-                let open: Vec<ResourceId> = slot
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .filter(|&id| is_open(rules.closed, Holder::Resource(id), start, end))
-                    .collect();
-                if !open.iter().any(|&id| is_free(Holder::Resource(id))) {
-                    let wanted = open
-                        .iter()
-                        .find(|id| known.is_some_and(|known| known.resources.contains(id)))
-                        .or(open.first());
-                    let Some(&wanted) = wanted else {
-                        return BTreeSet::new();
-                    };
-                    needed.push(Holder::Resource(wanted));
-                }
-            }
-            for slot in self
-                .selected_participants
-                .get(&activity)
-                .into_iter()
-                .flatten()
-            {
-                let open: Vec<ParticipantId> = slot
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .filter(|&id| is_open(rules.closed, Holder::Participant(id), start, end))
-                    .collect();
-                if !open.iter().any(|&id| is_free(Holder::Participant(id))) {
-                    let wanted = open
-                        .iter()
-                        .find(|id| known.is_some_and(|known| known.participants.contains(id)))
-                        .or(open.first());
-                    let Some(&wanted) = wanted else {
-                        return BTreeSet::new();
-                    };
-                    needed.push(Holder::Participant(wanted));
-                }
-            }
-            if needed.is_empty() {
-                continue;
-            }
-            for (&other, placement) in &state.placements {
-                if placement.start < end
-                    && start < placement.start + self.length(other)
-                    && self
-                        .holders(other, placement)
-                        .iter()
-                        .any(|holder| needed.contains(holder))
-                {
-                    blockers.insert(unit_of[&other]);
-                }
-            }
-        }
-        // A break the unit would close needs one free run back: the one the fewest units hold.
-        let own: Vec<(Holder, i64, i64)> = unit
-            .members
-            .iter()
-            .flat_map(|&(activity, offset)| {
-                let start = anchor + offset;
-                let end = start + self.length(activity);
-                self.fixed_holders(activity)
-                    .into_iter()
-                    .map(move |holder| (holder, start, end))
-            })
-            .collect();
-        for &(holder, _, _) in &own {
-            for (from, to, run) in rules.lost_breaks(holder, &own, &state.occupancy) {
-                let in_the_way = (from..=to - run)
-                    .filter(|&start| !overlaps(&own, holder, start, start + run))
-                    .map(|start| {
-                        state
-                            .placements
-                            .iter()
-                            .filter(|(id, placement)| {
-                                placement.start < start + run
-                                    && start < placement.start + self.length(**id)
-                                    && self.holders(**id, placement).contains(&holder)
-                            })
-                            .map(|(id, _)| unit_of[id])
-                            .collect::<BTreeSet<usize>>()
-                    })
-                    .min_by_key(|units| units.difference(&blockers).count());
-                blockers.extend(in_the_way.into_iter().flatten());
-            }
-        }
-        blockers
-    }
-
-    fn length(&self, activity: ActivityId) -> i64 {
-        i64::try_from(self.activities[&activity].duration()).unwrap_or(0)
-    }
-
-    /// Everybody and everything a placed activity occupies.
-    fn holders(&self, activity: ActivityId, placement: &Placement) -> Vec<Holder> {
-        let mut holders = self.fixed_holders(activity);
-        holders.extend(placement.resources.iter().map(|&r| Holder::Resource(r)));
-        holders.extend(
-            placement
-                .participants
-                .iter()
-                .map(|&p| Holder::Participant(p)),
-        );
-        holders
-    }
-
-    /// The baseline placements the narrowed domains still allow: a start left to the activity and
-    /// one candidate per requirement slot.
-    fn held(
-        &self,
-        baseline: &Solution,
-        domains: &TrailedDomains,
-    ) -> BTreeMap<ActivityId, Placement> {
-        let values = self.assignment_map(baseline);
-        let allows = |variable: VariableId| {
-            values.get(&variable).is_some_and(|&value| {
-                domains
-                    .get(&variable)
-                    .is_some_and(|domain| domain.contains(value))
-            })
-        };
-        self.variables
-            .iter()
-            .filter(|(_, (start, end))| allows(*start) && allows(*end))
-            .filter_map(|(&activity, (start, _))| {
-                Some((
-                    activity,
-                    Placement {
-                        start: values[start],
-                        resources: chosen(self.selected_resources.get(&activity), &values, allows)?,
-                        participants: chosen(
-                            self.selected_participants.get(&activity),
-                            &values,
-                            allows,
-                        )?,
-                    },
-                ))
-            })
-            .collect()
+        Some(Placer {
+            internal: self,
+            units,
+            unit_of,
+            domains,
+            resources,
+            participants,
+            fixed,
+            origin,
+            length,
+            rules: Rules {
+                capacities,
+                choice_group,
+                group_candidates,
+                pattern_group,
+                start_limits,
+                active_limits,
+                buckets,
+                breaks,
+                closed,
+                known,
+            },
+        })
     }
 
     /// Joins activities via `SameStart` and `FixedOffset` into units with fixed offsets.
@@ -820,25 +432,139 @@ impl InternalCompiled {
         holders.dedup();
         holders
     }
+}
 
+/// Places the activities of one compiled problem as units.
+pub(crate) struct Placer<'a> {
+    pub(crate) internal: &'a InternalCompiled,
+    pub(crate) units: Vec<Unit>,
+    pub(crate) unit_of: HashMap<ActivityId, usize>,
+    /// The domains after propagation.
+    domains: TrailedDomains,
+    /// Per activity and requirement slot, the candidates the domains still allow.
+    resources: HashMap<ActivityId, Vec<Vec<ResourceId>>>,
+    participants: HashMap<ActivityId, Vec<Vec<ParticipantId>>>,
+    /// Whom and what an activity needs in any case.
+    fixed: HashMap<ActivityId, Vec<Holder>>,
+    origin: i64,
+    length: usize,
+    pub(crate) rules: Rules<'a>,
+}
+
+impl Placer<'_> {
+    /// Plain attempts to place everything, and what the best of them left over.
+    pub(crate) fn plain_attempts(&self, deadline: Option<Instant>) -> (Placements, Vec<usize>) {
+        let mut order: Vec<usize> = (0..self.units.len()).collect();
+        self.tightest_first(&mut order);
+        let mut best: Option<(Vec<usize>, BTreeMap<ActivityId, Placement>)> = None;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            let mut rng = Lcg(0x5eed_c0de ^ u64::from(attempt).wrapping_mul(0x9e37_79b9));
+            let mut state = self.nothing_placed();
+            let mut failed: Vec<usize> = Vec::new();
+            for &index in &order {
+                let unit = &self.units[index];
+                let mut starts = unit.starts.clone();
+                rng.mix(&mut starts);
+                // What does not fit is left out for now, so that it displaces nothing.
+                match starts
+                    .iter()
+                    .find_map(|&anchor| self.try_place(unit, anchor, &state, &mut rng))
+                {
+                    Some(placements) => self.commit(placements, &mut state),
+                    None => failed.push(index),
+                }
+            }
+            let first_failure = failed.first().copied();
+            if best
+                .as_ref()
+                .is_none_or(|(held, _)| failed.len() < held.len())
+            {
+                best = Some((failed, state.placements));
+            }
+            let Some(failed) = first_failure else {
+                break;
+            };
+            order.retain(|&index| index != failed);
+            order.insert(0, failed);
+        }
+        let (failed, placements) = best.expect("the first attempt always runs");
+        (placements.into_iter().collect(), failed)
+    }
+
+    /// What of `values` may stay, and the units that have to be placed. A unit stays only as a
+    /// whole, with its members at the distances the relations ask for.
+    pub(crate) fn split(&self, values: &HashMap<VariableId, i64>) -> (Placements, Vec<usize>) {
+        let mut held = self.held(values);
+        held.retain(|&activity, placement| {
+            let end = placement.start + self.length(activity);
+            self.holders(activity, placement)
+                .into_iter()
+                .all(|holder| is_open(&self.rules.closed, holder, placement.start, end))
+        });
+        let (kept, mut open): (Vec<usize>, Vec<usize>) =
+            (0..self.units.len()).partition(|&index| {
+                let mut anchors = self.units[index]
+                    .members
+                    .iter()
+                    .map(|(id, offset)| held.get(id).map(|placement| placement.start - offset));
+                let first = anchors.next().flatten();
+                first.is_some() && anchors.all(|anchor| anchor == first)
+            });
+        self.tightest_first(&mut open);
+        let kept = kept
+            .iter()
+            .flat_map(|&index| &self.units[index].members)
+            .map(|(id, _)| (*id, held[id].clone()))
+            .collect();
+        (kept, open)
+    }
+
+    /// Tightest unit first: little start choice, many members, long duration.
+    fn tightest_first(&self, order: &mut [usize]) {
+        Lcg(0x5eed_c0de).mix(order);
+        order.sort_by_key(|&index| {
+            let unit = &self.units[index];
+            let duration: i64 = unit.members.iter().map(|&(id, _)| self.length(id)).sum();
+            (
+                unit.starts.len(),
+                std::cmp::Reverse(unit.members.len()),
+                std::cmp::Reverse(duration),
+            )
+        });
+    }
+
+    /// Whether a flexible requirement of `activity` has more than one candidate.
+    pub(crate) fn has_choice(&self, activity: ActivityId) -> bool {
+        let resources = self.resources.get(&activity).into_iter().flatten();
+        let participants = self.participants.get(&activity).into_iter().flatten();
+        resources.map(Vec::len).any(|count| count > 1)
+            || participants.map(Vec::len).any(|count| count > 1)
+    }
+
+    pub(crate) fn nothing_placed(&self) -> Attempt {
+        Attempt::new((self.origin, self.length))
+    }
+
+    /// Places `unit` at `anchor` where nothing in `state` is in the way.
     fn try_place(
         &self,
         unit: &Unit,
         anchor: i64,
         state: &Attempt,
-        rules: &Rules<'_>,
         rng: &mut Lcg,
-    ) -> Option<Vec<(ActivityId, Placement)>> {
+    ) -> Option<Placements> {
         let Rules {
-            choice_group,
-            group_candidates,
             pattern_group,
             start_limits,
             active_limits,
             buckets,
             known,
             ..
-        } = *rules;
+        } = &self.rules;
+        let rules = &self.rules;
         // Whether a holder may still become active in this bucket: already active, or room left.
         let mut opened: HashMap<Holder, Vec<usize>> = HashMap::new();
         let may_be_active =
@@ -847,12 +573,12 @@ impl InternalCompiled {
                     return true;
                 };
                 let used = state.active.get(&holder);
-                if used.is_some_and(|set| set.contains(&bucket))
+                if used.is_some_and(|set| set.contains_key(&bucket))
                     || opened.get(&holder).is_some_and(|new| new.contains(&bucket))
                 {
                     return true;
                 }
-                used.map_or(0, BTreeSet::len) + opened.get(&holder).map_or(0, Vec::len) < limit
+                used.map_or(0, BTreeMap::len) + opened.get(&holder).map_or(0, Vec::len) < limit
             };
         // Starts this unit itself already claims per (rule, day).
         let mut own_starts: HashMap<(usize, usize), u64> = HashMap::new();
@@ -862,9 +588,9 @@ impl InternalCompiled {
         let mut result = Vec::with_capacity(unit.members.len());
         for &(activity, offset) in &unit.members {
             let start = anchor + offset;
-            let end = start + i64::try_from(self.activities[&activity].duration()).ok()?;
+            let end = start + self.length(activity);
             let bucket = bucket_of(buckets, start);
-            for holder in self.fixed_holders(activity) {
+            for &holder in &self.fixed[&activity] {
                 if !state.occupancy.free(holder, capacity(holder), start, end)
                     || overlaps(&own, holder, start, end)
                     || !may_be_active(&opened, holder, bucket)
@@ -896,9 +622,8 @@ impl InternalCompiled {
                 }
             }
             let mut resources = Vec::new();
-            for slot in self.selected_resources.get(&activity).into_iter().flatten() {
-                let mut candidates: Vec<ResourceId> =
-                    slot.iter().map(|&(resource, _)| resource).collect();
+            for slot in self.resources.get(&activity).into_iter().flatten() {
+                let mut candidates: Vec<ResourceId> = slot.clone();
                 rng.mix(&mut candidates);
                 if let Some(known) = known.get(&activity) {
                     candidates.sort_by_key(|resource| !known.resources.contains(resource));
@@ -906,7 +631,7 @@ impl InternalCompiled {
                 let resource = candidates.into_iter().find(|&resource| {
                     let holder = Holder::Resource(resource);
                     state.occupancy.free(holder, capacity(holder), start, end)
-                        && is_open(rules.closed, holder, start, end)
+                        && is_open(&rules.closed, holder, start, end)
                         && !overlaps(&own, holder, start, end)
                         && may_be_active(&opened, holder, bucket)
                 })?;
@@ -918,24 +643,8 @@ impl InternalCompiled {
                 resources.push(resource);
             }
             let mut participants = Vec::new();
-            // Whom a choice group may still pick: what it settled on, before that everyone all its
-            // activities could take.
-            let agreed = choice_group
-                .get(&activity)
-                .map(|group| state.chosen.get(group).unwrap_or(&group_candidates[*group]));
-            for slot in self
-                .selected_participants
-                .get(&activity)
-                .into_iter()
-                .flatten()
-            {
-                let mut options: Vec<ParticipantId> =
-                    slot.iter().map(|&(participant, _)| participant).collect();
-                if let Some(agreed) = agreed
-                    && options.iter().any(|option| agreed.contains(option))
-                {
-                    options.retain(|option| agreed.contains(option));
-                }
+            for slot in self.participants.get(&activity).into_iter().flatten() {
+                let mut options = self.agreed(activity, slot, state);
                 rng.mix(&mut options);
                 options.sort_by_key(|option| {
                     (
@@ -948,7 +657,7 @@ impl InternalCompiled {
                 let picked = options.into_iter().find(|&option| {
                     let holder = Holder::Participant(option);
                     state.occupancy.free(holder, 1, start, end)
-                        && is_open(rules.closed, holder, start, end)
+                        && is_open(&rules.closed, holder, start, end)
                         && !overlaps(&own, holder, start, end)
                         && may_be_active(&opened, holder, bucket)
                 })?;
@@ -973,12 +682,7 @@ impl InternalCompiled {
             .then_some(result)
     }
 
-    fn commit(
-        &self,
-        placements: Vec<(ActivityId, Placement)>,
-        state: &mut Attempt,
-        rules: &Rules<'_>,
-    ) {
+    pub(crate) fn commit(&self, placements: Placements, state: &mut Attempt) {
         let Rules {
             choice_group,
             group_candidates,
@@ -987,37 +691,41 @@ impl InternalCompiled {
             active_limits,
             buckets,
             ..
-        } = *rules;
+        } = &self.rules;
         for (activity, placement) in placements {
             let duration = self.length(activity);
             let (start, end) = (placement.start, placement.start + duration);
             let bucket = bucket_of(buckets, start);
             for holder in self.holders(activity, &placement) {
                 if active_limits.contains_key(&holder) {
-                    state.active.entry(holder).or_default().insert(bucket);
+                    *state
+                        .active
+                        .entry(holder)
+                        .or_default()
+                        .entry(bucket)
+                        .or_default() += 1;
                 }
-            }
-            for holder in self.fixed_holders(activity) {
                 state.occupancy.take(holder, start, end);
-            }
-            for &resource in &placement.resources {
-                state.occupancy.take(Holder::Resource(resource), start, end);
+                state
+                    .held
+                    .entry(holder)
+                    .or_default()
+                    .push((start, end, activity));
             }
             for &participant in &placement.participants {
-                state
-                    .occupancy
-                    .take(Holder::Participant(participant), start, end);
                 *state.load.entry(participant).or_default() += duration;
             }
             if let Some(&group) = choice_group.get(&activity) {
-                state.chosen.entry(group).or_insert_with(|| {
-                    placement
+                let settled = state.chosen.entry(group).or_insert_with(|| {
+                    let shared = placement
                         .participants
                         .iter()
                         .copied()
                         .filter(|participant| group_candidates[group].contains(participant))
-                        .collect()
+                        .collect();
+                    (shared, 0)
                 });
+                settled.1 += 1;
             }
             for &(rule, _) in start_limits.get(&activity).into_iter().flatten() {
                 *state
@@ -1036,83 +744,347 @@ impl InternalCompiled {
         }
     }
 
-    /// A placement without regard to conflicts: the baseline's candidate per slot, or the first.
-    fn fallback_placement(
+    /// Takes a placed activity out again: the exact opposite of [`Self::commit`].
+    pub(crate) fn remove(&self, activity: ActivityId, state: &mut Attempt) -> Placement {
+        let placement = state
+            .placements
+            .remove(&activity)
+            .expect("only placed activities are removed");
+        let duration = self.length(activity);
+        let (start, end) = (placement.start, placement.start + duration);
+        let bucket = bucket_of(&self.rules.buckets, start);
+        for holder in self.holders(activity, &placement) {
+            if let Some(active) = state.active.get_mut(&holder)
+                && let Some(count) = active.get_mut(&bucket)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&bucket);
+                }
+            }
+            state.occupancy.give_back(holder, start, end);
+            if let Some(held) = state.held.get_mut(&holder)
+                && let Some(index) = held.iter().position(|&(_, _, id)| id == activity)
+            {
+                held.swap_remove(index);
+            }
+        }
+        for participant in &placement.participants {
+            *state.load.entry(*participant).or_default() -= duration;
+        }
+        if let Some(group) = self.rules.choice_group.get(&activity)
+            && let Some(settled) = state.chosen.get_mut(group)
+        {
+            settled.1 -= 1;
+            if settled.1 == 0 {
+                state.chosen.remove(group);
+            }
+        }
+        for &(rule, _) in self.rules.start_limits.get(&activity).into_iter().flatten() {
+            if let Some(count) = state
+                .starts
+                .get_mut(&(rule, day_of(&self.rules.buckets, start)))
+            {
+                *count -= 1;
+            }
+        }
+        if let Some(&pattern) = self.rules.pattern_group.get(&activity)
+            && let Some(blocks) = state.pattern_blocks.get_mut(&(pattern, bucket))
+            && let Some(index) = blocks.iter().position(|&block| block == (start, end))
+        {
+            blocks.swap_remove(index);
+        }
+        placement
+    }
+
+    /// Where and with what `unit` goes at `anchor`, and the units that have to leave for it. A free
+    /// candidate is taken before one somebody has to leave for. `None` where nobody's leaving
+    /// helps. With `as_known` only what the baseline chose is a candidate.
+    pub(crate) fn plan(
+        &self,
+        unit: &Unit,
+        anchor: i64,
+        as_known: bool,
+        state: &Attempt,
+        rng: &mut Lcg,
+    ) -> Option<(Placements, BTreeSet<usize>)> {
+        let rules = &self.rules;
+        let mut blockers = BTreeSet::new();
+        let mut own: Vec<(Holder, i64, i64)> = Vec::new();
+        for &(activity, offset) in &unit.members {
+            let start = anchor + offset;
+            let end = start + self.length(activity);
+            for &holder in &self.fixed[&activity] {
+                if overlaps(&own, holder, start, end) {
+                    return None;
+                }
+                own.push((holder, start, end));
+                blockers.extend(self.in_the_way(holder, start, end, state));
+            }
+        }
+        let mut placements = Vec::with_capacity(unit.members.len());
+        for &(activity, offset) in &unit.members {
+            let start = anchor + offset;
+            let end = start + self.length(activity);
+            let known = rules.known.get(&activity);
+            // The cheapest candidate of a slot: the baseline's if it is free, any free one, or the
+            // one the fewest further units have to leave.
+            let mut pick = |candidates: Vec<(Holder, bool)>, blockers: &mut BTreeSet<usize>| {
+                let mut best: Option<((usize, bool), Holder, BTreeSet<usize>)> = None;
+                for (holder, is_known) in candidates {
+                    if (as_known && !is_known)
+                        || overlaps(&own, holder, start, end)
+                        || !is_open(&rules.closed, holder, start, end)
+                    {
+                        continue;
+                    }
+                    let leaving = self.in_the_way(holder, start, end, state);
+                    let cost = (leaving.difference(blockers).count(), !is_known);
+                    if best.as_ref().is_none_or(|(held, _, _)| cost < *held) {
+                        best = Some((cost, holder, leaving));
+                    }
+                    if cost == (0, false) {
+                        break;
+                    }
+                }
+                let (_, holder, leaving) = best?;
+                own.push((holder, start, end));
+                blockers.extend(leaving);
+                Some(holder)
+            };
+            let mut resources = Vec::new();
+            for slot in self.resources.get(&activity).into_iter().flatten() {
+                let mut slot = slot.clone();
+                rng.mix(&mut slot);
+                let candidates = slot
+                    .into_iter()
+                    .map(|id| {
+                        let is_known = known.is_some_and(|known| known.resources.contains(&id));
+                        (Holder::Resource(id), is_known)
+                    })
+                    .collect();
+                let Holder::Resource(picked) = pick(candidates, &mut blockers)? else {
+                    unreachable!("a resource slot offers resources");
+                };
+                resources.push(picked);
+            }
+            let mut participants = Vec::new();
+            for slot in self.participants.get(&activity).into_iter().flatten() {
+                let mut slot = self.agreed(activity, slot, state);
+                rng.mix(&mut slot);
+                slot.sort_by_key(|id| state.load.get(id).copied().unwrap_or(0));
+                let candidates = slot
+                    .into_iter()
+                    .map(|id| {
+                        let is_known = known.is_some_and(|known| known.participants.contains(&id));
+                        (Holder::Participant(id), is_known)
+                    })
+                    .collect();
+                let Holder::Participant(picked) = pick(candidates, &mut blockers)? else {
+                    unreachable!("a participant slot offers participants");
+                };
+                participants.push(picked);
+            }
+            placements.push((
+                activity,
+                Placement {
+                    start,
+                    resources,
+                    participants,
+                },
+            ));
+        }
+        // A break the unit would close needs one free run back: the one the fewest units hold.
+        for &(holder, _, _) in &own {
+            for (from, to, run) in rules.lost_breaks(holder, &own, &state.occupancy) {
+                let in_the_way = (from..=to - run)
+                    .filter(|&start| !overlaps(&own, holder, start, start + run))
+                    .map(|start| self.holding(holder, start, start + run, state))
+                    .min_by_key(|units| units.difference(&blockers).count())?;
+                blockers.extend(in_the_way);
+            }
+        }
+        Some((placements, blockers))
+    }
+
+    /// The units that hold `holder` somewhere in `[start, end)`.
+    fn holding(&self, holder: Holder, start: i64, end: i64, state: &Attempt) -> BTreeSet<usize> {
+        state
+            .held
+            .get(&holder)
+            .into_iter()
+            .flatten()
+            .filter(|&&(from, to, _)| from < end && start < to)
+            .map(|(_, _, id)| self.unit_of[id])
+            .collect()
+    }
+
+    /// The units that have to leave before `holder` can take on something in `[start, end)`.
+    fn in_the_way(&self, holder: Holder, start: i64, end: i64, state: &Attempt) -> BTreeSet<usize> {
+        let capacity = self.rules.capacity(holder);
+        if state.occupancy.free(holder, capacity, start, end) {
+            return BTreeSet::new();
+        }
+        // Of several at once only as many leave as have to, the smallest first.
+        let mut holding: Vec<usize> = self
+            .holding(holder, start, end, state)
+            .into_iter()
+            .collect();
+        holding.sort_by_key(|&index| self.units[index].members.len());
+        let staying = capacity.saturating_sub(1) as usize;
+        holding.truncate(holding.len().saturating_sub(staying));
+        holding.into_iter().collect()
+    }
+
+    /// The candidates of a participant slot that fit what the choice group of `activity` settled
+    /// on, or all of them where none does.
+    fn agreed(
         &self,
         activity: ActivityId,
-        start: i64,
-        known: &HashMap<ActivityId, &Assignment>,
-    ) -> Placement {
-        let known = known.get(&activity);
+        slot: &[ParticipantId],
+        state: &Attempt,
+    ) -> Vec<ParticipantId> {
+        let rules = &self.rules;
+        let agreed = rules.choice_group.get(&activity).map(|group| {
+            state
+                .chosen
+                .get(group)
+                .map_or(&rules.group_candidates[*group], |(chosen, _)| chosen)
+        });
+        match agreed {
+            Some(agreed) if slot.iter().any(|option| agreed.contains(option)) => slot
+                .iter()
+                .copied()
+                .filter(|option| agreed.contains(option))
+                .collect(),
+            _ => slot.to_vec(),
+        }
+    }
+
+    pub(crate) fn length(&self, activity: ActivityId) -> i64 {
+        i64::try_from(self.internal.activities[&activity].duration()).unwrap_or(0)
+    }
+
+    /// Everybody and everything a placed activity occupies.
+    pub(crate) fn holders(&self, activity: ActivityId, placement: &Placement) -> Vec<Holder> {
+        let mut holders = self.fixed[&activity].clone();
+        holders.extend(placement.resources.iter().map(|&r| Holder::Resource(r)));
+        holders.extend(
+            placement
+                .participants
+                .iter()
+                .map(|&p| Holder::Participant(p)),
+        );
+        holders
+    }
+
+    /// The placements in `values` the narrowed domains still allow: a start left to the activity and
+    /// one candidate per requirement slot.
+    fn held(&self, values: &HashMap<VariableId, i64>) -> BTreeMap<ActivityId, Placement> {
+        let allows = |variable: VariableId| {
+            values.get(&variable).is_some_and(|&value| {
+                self.domains
+                    .get(&variable)
+                    .is_some_and(|domain| domain.contains(value))
+            })
+        };
+        self.internal
+            .variables
+            .iter()
+            .filter(|(_, (start, end))| allows(*start) && allows(*end))
+            .filter_map(|(&activity, (start, _))| {
+                Some((
+                    activity,
+                    Placement {
+                        start: values[start],
+                        resources: chosen(
+                            self.internal.selected_resources.get(&activity),
+                            values,
+                            allows,
+                        )?,
+                        participants: chosen(
+                            self.internal.selected_participants.get(&activity),
+                            values,
+                            allows,
+                        )?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// A placement without regard to conflicts: the baseline's candidate per slot, or the first.
+    pub(crate) fn fallback_placement(&self, activity: ActivityId, start: i64) -> Placement {
+        let known = self.rules.known.get(&activity);
         Placement {
             start,
             resources: preferred(
-                self.selected_resources.get(&activity),
+                self.resources.get(&activity),
                 known.map_or(&[], |known| &known.resources),
             ),
             participants: preferred(
-                self.selected_participants.get(&activity),
+                self.participants.get(&activity),
                 known.map_or(&[], |known| &known.participants),
             ),
         }
     }
 
-    /// Translates the placements into values for start, end and selection variables. Whatever
-    /// is missing here, `repair_from` sets itself.
-    fn to_assignment(
+    /// A placement as values for the start, end and selection variables of its activity.
+    pub(crate) fn values_of(
         &self,
-        placements: &BTreeMap<ActivityId, Placement>,
-    ) -> HashMap<VariableId, i64> {
-        let mut assignment = HashMap::new();
-        for (activity, placement) in placements {
-            let Some(&(start, end)) = self.variables.get(activity) else {
-                continue;
-            };
-            let duration = i64::try_from(self.activities[activity].duration()).unwrap_or(0);
-            assignment.insert(start, placement.start);
-            assignment.insert(end, placement.start + duration);
-            for (slot, chosen) in self
-                .selected_resources
-                .get(activity)
-                .into_iter()
-                .flatten()
-                .zip(&placement.resources)
-            {
-                for &(resource, presence) in slot {
-                    assignment.insert(presence, i64::from(resource == *chosen));
-                }
-            }
-            for (slot, chosen) in self
-                .selected_participants
-                .get(activity)
-                .into_iter()
-                .flatten()
-                .zip(&placement.participants)
-            {
-                for &(participant, presence) in slot {
-                    assignment.insert(presence, i64::from(participant == *chosen));
-                }
+        activity: ActivityId,
+        placement: &Placement,
+    ) -> Vec<(VariableId, i64)> {
+        let internal = self.internal;
+        let (start, end) = internal.variables[&activity];
+        let mut values = vec![
+            (start, placement.start),
+            (end, placement.start + self.length(activity)),
+        ];
+        for (slot, chosen) in internal
+            .selected_resources
+            .get(&activity)
+            .into_iter()
+            .flatten()
+            .zip(&placement.resources)
+        {
+            for &(resource, presence) in slot {
+                values.push((presence, i64::from(resource == *chosen)));
             }
         }
-        assignment
+        for (slot, chosen) in internal
+            .selected_participants
+            .get(&activity)
+            .into_iter()
+            .flatten()
+            .zip(&placement.participants)
+        {
+            for &(participant, presence) in slot {
+                values.push((presence, i64::from(participant == *chosen)));
+            }
+        }
+        values
     }
 }
 
 /// The state of one attempt.
-struct Attempt {
+pub(crate) struct Attempt {
     occupancy: Occupancy,
     /// Per (block-shape group, bucket) the placed blocks — two blocks of the same group may not
     /// touch within a bucket, otherwise they would read as one longer block.
     pattern_blocks: HashMap<(usize, usize), Vec<(i64, i64)>>,
     /// Per (start upper bound, day), how many activities already start there.
     starts: HashMap<(usize, usize), u64>,
-    /// Per holder with a bucket limit, the buckets in which it is already active.
-    active: HashMap<Holder, BTreeSet<usize>>,
-    /// Whom each choice group settled on: the shared candidates its first placed activity took.
-    chosen: HashMap<usize, BTreeSet<ParticipantId>>,
+    /// Per holder with a bucket limit, how many placed activities each of its active buckets has.
+    active: HashMap<Holder, BTreeMap<usize, u32>>,
+    /// Whom each choice group settled on — the shared candidates its first placed activity took —
+    /// and how many of its activities are placed.
+    chosen: HashMap<usize, (BTreeSet<ParticipantId>, usize)>,
+    /// What each holder is taken by.
+    held: HashMap<Holder, Vec<(i64, i64, ActivityId)>>,
     /// Occupied time per selectable participant, so that the choice spreads out.
     load: HashMap<ParticipantId, i64>,
-    placements: BTreeMap<ActivityId, Placement>,
+    pub(crate) placements: BTreeMap<ActivityId, Placement>,
 }
 
 impl Attempt {
@@ -1124,6 +1096,7 @@ impl Attempt {
             starts: HashMap::new(),
             active: HashMap::new(),
             chosen: HashMap::new(),
+            held: HashMap::new(),
             load: HashMap::new(),
             placements: BTreeMap::new(),
         }
@@ -1132,20 +1105,19 @@ impl Attempt {
 
 /// The rules an attempt observes while placing — bundled, because every placement needs all of
 /// them.
-#[derive(Clone, Copy)]
-struct Rules<'a> {
-    capacities: &'a HashMap<ResourceId, u16>,
-    choice_group: &'a HashMap<ActivityId, usize>,
+pub(crate) struct Rules<'a> {
+    capacities: HashMap<ResourceId, u32>,
+    choice_group: HashMap<ActivityId, usize>,
     /// Per choice group, the participants all its activities could take.
-    group_candidates: &'a [BTreeSet<ParticipantId>],
-    pattern_group: &'a HashMap<ActivityId, usize>,
-    start_limits: &'a HashMap<ActivityId, Vec<(usize, u64)>>,
-    active_limits: &'a HashMap<Holder, usize>,
-    buckets: &'a [BucketRange],
-    breaks: &'a HashMap<Holder, Vec<(i64, i64, i64)>>,
-    closed: &'a HashMap<Holder, Closed<'a>>,
+    group_candidates: Vec<BTreeSet<ParticipantId>>,
+    pattern_group: HashMap<ActivityId, usize>,
+    start_limits: HashMap<ActivityId, Vec<(usize, u64)>>,
+    active_limits: HashMap<Holder, usize>,
+    pub(crate) buckets: Vec<BucketRange>,
+    breaks: HashMap<Holder, Vec<(i64, i64, i64)>>,
+    closed: HashMap<Holder, Closed<'a>>,
     /// What the baseline says about an activity: its choices are tried first.
-    known: &'a HashMap<ActivityId, &'a Assignment>,
+    pub(crate) known: HashMap<ActivityId, &'a Assignment>,
 }
 
 impl Rules<'_> {
@@ -1171,19 +1143,11 @@ impl Rules<'_> {
             .collect()
     }
 
-    fn capacity(&self, holder: Holder) -> u16 {
+    fn capacity(&self, holder: Holder) -> u32 {
         match holder {
             Holder::Participant(_) => 1,
             Holder::Resource(resource) => self.capacities.get(&resource).copied().unwrap_or(1),
         }
-    }
-
-    fn is_known_start(&self, unit: &Unit, anchor: i64) -> bool {
-        unit.members.iter().any(|(id, offset)| {
-            self.known
-                .get(id)
-                .is_some_and(|known| known.window.start == anchor + offset)
-        })
     }
 }
 
@@ -1207,19 +1171,42 @@ fn overlaps(own: &[(Holder, i64, i64)], holder: Holder, start: i64, end: i64) ->
         .any(|&(other, from, to)| other == holder && from < end && start < to)
 }
 
+/// Per slot the candidates whose presence `domains` still allow.
+fn open_candidates<T: Copy>(
+    slots: &Slots<T>,
+    domains: &TrailedDomains,
+) -> HashMap<ActivityId, Vec<Vec<T>>> {
+    slots
+        .iter()
+        .map(|(&activity, slots)| {
+            let open = slots
+                .iter()
+                .map(|slot| {
+                    slot.iter()
+                        .filter(|(_, presence)| {
+                            domains
+                                .get(presence)
+                                .is_some_and(|domain| domain.contains(1))
+                        })
+                        .map(|&(candidate, _)| candidate)
+                        .collect()
+                })
+                .collect();
+            (activity, open)
+        })
+        .collect()
+}
+
 /// Per slot the first candidate among `wanted`, or else the slot's first.
-fn preferred<T: Copy + PartialEq>(
-    slots: Option<&Vec<Vec<(T, VariableId)>>>,
-    wanted: &[T],
-) -> Vec<T> {
+fn preferred<T: Copy + PartialEq>(slots: Option<&Vec<Vec<T>>>, wanted: &[T]) -> Vec<T> {
     slots
         .into_iter()
         .flatten()
         .filter_map(|slot| {
             slot.iter()
-                .find(|(candidate, _)| wanted.contains(candidate))
+                .find(|candidate| wanted.contains(candidate))
                 .or(slot.first())
-                .map(|&(candidate, _)| candidate)
+                .copied()
         })
         .collect()
 }
@@ -1246,7 +1233,7 @@ fn chosen<T: Copy>(
         .collect()
 }
 
-fn bucket_of(buckets: &[BucketRange], value: i64) -> usize {
+pub(crate) fn bucket_of(buckets: &[BucketRange], value: i64) -> usize {
     buckets
         .iter()
         .find(|range| range.start <= value && value < range.end)
@@ -1263,11 +1250,19 @@ fn day_of(buckets: &[BucketRange], value: i64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use crate::batch::InternalCompiled;
+    use crate::unit_search::UnitSearch;
     use crate::{
         Activity, ActivityId, DayTemplate, MaximumBucketStarts, Participant,
         ParticipantChoiceGroup, ParticipantId, ParticipantRequirement, ScheduleTemplate,
         SchedulingProblem, SlotTemplate, TimeWindow, compile,
     };
+    use unifier::Assignment;
+
+    fn placed(internal: &InternalCompiled, problem: &SchedulingProblem) -> Assignment {
+        let placer = internal.placer(problem, None).expect("placeable");
+        UnitSearch::new(&placer, placer.plain_attempts(None), 1).into_values()
+    }
 
     /// A cap on starts holds per concrete day, so one start per day places five activities in five
     /// one-day cycles.
@@ -1288,7 +1283,7 @@ mod tests {
         .with_maximum_bucket_starts(MaximumBucketStarts::new(ids.to_vec(), 1));
         let internal = compile(&problem).unwrap().internal;
 
-        let start = internal.greedy_start(&problem, None).expect("placeable");
+        let start = placed(&internal, &problem);
         let assignment: Vec<_> = start.iter().map(|(&var, &value)| (var, value)).collect();
         let violations = internal
             .graph
@@ -1327,7 +1322,7 @@ mod tests {
         .with_participant_choice_group(ParticipantChoiceGroup::new(ids.to_vec()));
         let internal = compile(&problem).unwrap().internal;
 
-        let start = internal.greedy_start(&problem, None).expect("placeable");
+        let start = placed(&internal, &problem);
         let assignment: Vec<_> = start.iter().map(|(&var, &value)| (var, value)).collect();
         let violations = internal
             .graph

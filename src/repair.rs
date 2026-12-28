@@ -1,14 +1,15 @@
-use crate::batch::{StabilityAssignment, StabilityBaseline, compile_with_stability};
+use crate::batch::{
+    InternalCompiled, StabilityAssignment, StabilityBaseline, compile_with_stability,
+    duration_as_i64,
+};
 use crate::{
     ActivityId, CancellationToken, CompiledProblem, ScoreLevel, ScoreRule, ScoreRuleKind, Solution,
     SolveOptions, SolveResult,
 };
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
-use unifier::{LnsSolver, SolverOptions};
-
-/// Share of the time limit spent at most on placing what the baseline leaves open.
-const PLACEMENT_BUDGET_DIVISOR: u32 = 10;
+use std::time::Duration;
+use unifier::solver::SharedIncumbent;
+use unifier::{Assignment, LnsSolver, SolverOptions, VariableId};
 
 #[derive(Debug, Clone)]
 pub struct RepairOptions {
@@ -56,6 +57,67 @@ pub enum RepairOutcome {
 pub struct RepairResult {
     pub outcome: RepairOutcome,
     pub result: SolveResult,
+}
+
+impl InternalCompiled {
+    /// `values` with a value in its domain for every variable: the nearest one where a value is not
+    /// allowed any more, the first start and the first open candidates where there is none.
+    ///
+    /// `LnsSolver::solve_from` drops a baseline that leaves out as much as one variable and solves
+    /// afresh. What breaks a rule here it repairs.
+    fn filled_up(&self, mut values: Assignment) -> Assignment {
+        let domains = self.graph.domains();
+        let nearest = |variable: VariableId, wanted: i64| {
+            let domain = &domains[&variable];
+            if domain.contains(wanted) {
+                return wanted;
+            }
+            domain
+                .values()
+                .into_iter()
+                .min_by_key(|value| value.abs_diff(wanted))
+                .expect("a validated graph has no empty domain")
+        };
+        for (id, &(start, end)) in &self.variables {
+            let wanted = values.get(&start).copied().unwrap_or(i64::MIN);
+            let at = nearest(start, wanted);
+            values.insert(start, at);
+            values.insert(
+                end,
+                nearest(end, at + duration_as_i64(self.activities[id].duration())),
+            );
+        }
+        let slots = |variables: Vec<VariableId>| {
+            let taken = variables
+                .iter()
+                .copied()
+                .find(|variable| values.get(variable) == Some(&1) && domains[variable].contains(1))
+                .or_else(|| {
+                    variables
+                        .iter()
+                        .copied()
+                        .find(|variable| domains[variable].contains(1))
+                });
+            variables
+                .into_iter()
+                .map(|variable| {
+                    (
+                        variable,
+                        nearest(variable, i64::from(taken == Some(variable))),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let resources = self.selected_resources.values().flatten();
+        let participants = self.selected_participants.values().flatten();
+        let chosen: Vec<(VariableId, i64)> = resources
+            .map(|slot| slot.iter().map(|&(_, variable)| variable).collect())
+            .chain(participants.map(|slot| slot.iter().map(|&(_, variable)| variable).collect()))
+            .flat_map(slots)
+            .collect();
+        values.extend(chosen);
+        values
+    }
 }
 
 impl CompiledProblem {
@@ -119,31 +181,29 @@ impl CompiledProblem {
                 }),
             };
         };
-        let started = Instant::now();
-        // The search needs a value for every variable and would otherwise drop the whole baseline
-        // for one activity it does not name. It also moves one variable at a time, so activities
-        // tied together that have to leave a closed window are better moved here, as one.
-        let cancelled = options
-            .cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled);
-        let baseline_assignment = (!cancelled)
-            .then(|| {
-                compiled.internal.greedy_start_from(
-                    &problem,
-                    Some(baseline),
-                    Some(started + options.time_limit / PLACEMENT_BUDGET_DIVISOR),
-                )
-            })
-            .flatten()
-            .unwrap_or_else(|| compiled.internal.assignment_map(baseline));
-        let outcome = LnsSolver::new(options.destroy_fraction).solve_from(
-            &compiled.internal.graph,
-            &baseline_assignment,
+        // The unit search keeps what may stay, and it alone moves activities that are tied together
+        // or that only a chain of others can make room for.
+        let named = compiled.internal.assignment_map(baseline);
+        let units = compiled
+            .internal
+            .placer(&problem, Some(baseline))
+            .map(|placer| (placer, named.clone()));
+        let values = compiled.internal.filled_up(named);
+        let incumbent = SharedIncumbent::new();
+        let outcome = compiled.internal.alongside(
+            units.as_ref(),
             &SolverOptions {
-                time_limit: Some(options.time_limit.saturating_sub(started.elapsed())),
+                time_limit: Some(options.time_limit),
                 cancellation_token: options.cancellation.clone(),
                 ..SolverOptions::default()
+            },
+            &incumbent,
+            |solver_options| {
+                LnsSolver::new(options.destroy_fraction).solve_from(
+                    &compiled.internal.graph,
+                    &values,
+                    solver_options,
+                )
             },
         );
         RepairResult {

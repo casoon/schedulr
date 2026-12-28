@@ -9,8 +9,21 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Changed
+
+- **Repair:** `repair` stays closer to the baseline in full plans with activities tied by `SameStart`
+  or `FixedOffset`: it moves them as one, starts from the baseline several times and keeps the
+  closest schedule. Details:
+  [analysis and repair](https://casoon.github.io/schedulr/docs/guides/analysis-and-repair/#repair).
+- **Solving:** more time now also improves tied activities. The default strategy
+  `ConstructThenPortfolio` runs a fifth worker that moves them as one; it uses five threads instead
+  of four.
+
 ### Fixed
 
+- **Repair:** over a horizon of more than 20,000 time units, one missing activity or one start that
+  is no longer allowed dropped the whole baseline, and the fresh solve was reported as `Repaired`.
+  The rest of the baseline is kept there as well.
 - **Repair:** `repair` keeps a baseline that leaves activities out: it places only those and those
   that may no longer stay where they are. One missing activity used to drop the whole baseline.
 - **Repair:** a closed resource or an absent participant that was chosen from candidates counts as

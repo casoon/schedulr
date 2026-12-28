@@ -9,6 +9,7 @@ mod model;
 mod pairwise_distance;
 mod repair;
 mod state;
+mod unit_search;
 
 pub use batch::{CancellationToken, CompiledProblem, SolveOptions, SolveStrategy, compile};
 pub use explain::{
