@@ -4,8 +4,11 @@ use crate::{
     SolveOptions, SolveResult,
 };
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unifier::{LnsSolver, SolverOptions};
+
+/// Share of the time limit spent at most on placing what the baseline leaves open.
+const PLACEMENT_BUDGET_DIVISOR: u32 = 10;
 
 #[derive(Debug, Clone)]
 pub struct RepairOptions {
@@ -116,12 +119,29 @@ impl CompiledProblem {
                 }),
             };
         };
-        let baseline_assignment = compiled.internal.assignment_map(baseline);
+        let started = Instant::now();
+        // The search needs a value for every variable and would otherwise drop the whole baseline
+        // for one activity it does not name. It also moves one variable at a time, so activities
+        // tied together that have to leave a closed window are better moved here, as one.
+        let cancelled = options
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        let baseline_assignment = (!cancelled)
+            .then(|| {
+                compiled.internal.greedy_start_from(
+                    &problem,
+                    Some(baseline),
+                    Some(started + options.time_limit / PLACEMENT_BUDGET_DIVISOR),
+                )
+            })
+            .flatten()
+            .unwrap_or_else(|| compiled.internal.assignment_map(baseline));
         let outcome = LnsSolver::new(options.destroy_fraction).solve_from(
             &compiled.internal.graph,
             &baseline_assignment,
             &SolverOptions {
-                time_limit: Some(options.time_limit),
+                time_limit: Some(options.time_limit.saturating_sub(started.elapsed())),
                 cancellation_token: options.cancellation.clone(),
                 ..SolverOptions::default()
             },

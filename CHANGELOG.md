@@ -9,6 +9,19 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Repair:** `repair` keeps a baseline that leaves activities out: it places only those and those
+  that may no longer stay where they are. One missing activity used to drop the whole baseline.
+- **Repair:** a closed resource or an absent participant that was chosen from candidates counts as
+  displaced; the activity takes another candidate at the same time where one is free.
+- **Repair:** activities tied by `SameStart` or `FixedOffset` leave a closed window together, and
+  others make room for them. In a full plan the repair could end with such a relation broken.
+- **Solving:** tightly tied problems are solved that used to end in a near-solution: activities tied
+  by `SameStart` or `FixedOffset` are placed as one and push others on, also as one. The start
+  schedule now leaves room for a `FreeRunWithin` break and uses no candidate while it is not
+  available.
+
 ## [0.15.0] - 2026-12-28
 
 ### Breaking
