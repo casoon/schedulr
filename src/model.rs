@@ -345,7 +345,14 @@ impl ResourceRequirement {
         }
     }
 
+    /// Requires `resource` to offer at least `units` of a named capacity dimension — a size, such
+    /// as 20 seats of a room (see [`Resource::with_capacity_dimension`]). `compile` refuses a
+    /// resource that is smaller or lacks the dimension.
+    ///
+    /// Only [`DEFAULT_CAPACITY_DIMENSION`] is shared between simultaneous activities; for any
+    /// other dimension the activity occupies one parallel unit of the resource, whatever its size.
     pub fn for_dimension(resource: ResourceId, dimension: impl Into<String>, units: u32) -> Self {
+        let dimension = dimension.into();
         Self {
             resource: Some(resource),
             resource_type: None,
@@ -353,8 +360,8 @@ impl ResourceRequirement {
             candidates: BTreeSet::new(),
             required_features: BTreeSet::new(),
             minimum_capacity: units,
-            minimum_capacity_dimension: DEFAULT_CAPACITY_DIMENSION.to_string(),
-            dimension: dimension.into(),
+            minimum_capacity_dimension: dimension.clone(),
+            dimension,
             units,
             attributes: BTreeMap::new(),
         }
@@ -459,6 +466,16 @@ impl ResourceRequirement {
 
     pub const fn units(&self) -> u32 {
         self.units
+    }
+
+    /// Units of [`DEFAULT_CAPACITY_DIMENSION`] the activity occupies while it runs: a size in
+    /// another dimension is a property the resource must have, not something activities share.
+    pub(crate) fn parallel_units(&self) -> u32 {
+        if self.dimension == DEFAULT_CAPACITY_DIMENSION {
+            self.units
+        } else {
+            1
+        }
     }
 
     pub fn attributes(&self) -> &BTreeMap<String, String> {
@@ -606,6 +623,13 @@ impl Activity {
 
     pub fn requirements(&self) -> &[ResourceRequirement] {
         &self.requirements
+    }
+
+    /// Whether `window` has this activity's duration and lies inside its allowed window.
+    pub(crate) fn admits(&self, window: TimeWindow) -> bool {
+        window.duration() == Some(self.duration)
+            && window.start >= self.allowed_window.start
+            && window.end <= self.allowed_window.end
     }
 }
 
@@ -1058,10 +1082,13 @@ impl SoftPenalty {
 /// bucket (e.g. one day): "sum of occupied duration per resource/participant and period bucket <=
 /// limit".
 ///
-/// Buckets come from the [`ScheduleTemplate`] — one bucket per [`DayTemplate`], repeated over the
-/// cycle; without a schedule template the whole modeled horizon counts as a single bucket. The
-/// limit is applied separately to each entity's assignments: a resource counts the activities that
-/// require it (weighted by the requirement's units), a participant counts the activities it
+/// Buckets come from the [`ScheduleTemplate`] — one per [`DayTemplate`] and cycle, so Monday of
+/// week A and Monday of week B are two days with a limit each. An activity running past the end of
+/// a day counts in each day with the part that lies there. Without a schedule template the whole
+/// modeled horizon counts as a single bucket.
+///
+/// The limit is applied separately to each entity's assignments: a resource counts the activities
+/// that require it (weighted by the requirement's units), a participant counts the activities it
 /// attends.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) the cap becomes a preference: every unit over the
@@ -1101,8 +1128,9 @@ impl MaximumDailyLoad {
 }
 
 /// One bucket a load rule is checked against: a half-open window plus the bucket it belongs to
-/// (plan 25, C1). The bucket index repeats across cycles — the same day of the cycle is the same
-/// bucket in every cycle, which is what makes "per day" mean "per day of the cycle".
+/// (plan 25, C1). The bucket index repeats across cycles — the same day of the cycle has the same
+/// index in every cycle. Only [`MaximumActiveBuckets`] counts per index, the other bucket rules
+/// count per window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketWindow {
     pub bucket: usize,
@@ -1161,7 +1189,9 @@ pub fn bucket_windows(
 }
 
 /// All activities in the group choose the **same** participant for their candidate requirement
-/// (plan 33.1).
+/// (plan 33.1). A candidate only some of them have is therefore never chosen. Where activities have
+/// several candidate requirements, this holds for the candidates all of them share: at least one
+/// is chosen, and each is chosen by all activities or by none.
 ///
 /// This is the engine primitive behind "one teacher per course": a course expanded into several
 /// activities (its terms, and one instance per cycle week) must not be split across different
@@ -1294,7 +1324,8 @@ pub fn matches_bucket_load_pattern(
 ///
 /// Counts activities, not occupied time: a two-unit block counts once, which is what separates
 /// this from [`MaximumDailyLoad`]. The buckets are the schedule template's own (see
-/// [`bucket_windows`]), so what a bucket means stays the caller's business.
+/// [`bucket_windows`]), so what a bucket means stays the caller's business. Monday of week A and
+/// Monday of week B are two days with a limit each.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) every start over the limit costs the penalty's
 /// weight instead.
@@ -1327,7 +1358,8 @@ impl MaximumBucketStarts {
 /// Hard cap on how many period buckets one entity is active in at all — "on at most four days".
 ///
 /// Asks *whether* anything of the entity lies in a bucket, not how much: which buckets stay free
-/// is left to the search, which is what separates it from blocking fixed windows.
+/// is left to the search, which is what separates it from blocking fixed windows. The same day of
+/// every cycle is one bucket here.
 ///
 /// With a [`SoftPenalty`] (see [`Self::soft`]) every bucket over the limit costs the penalty's
 /// weight instead.

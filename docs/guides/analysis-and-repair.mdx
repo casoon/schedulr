@@ -70,6 +70,10 @@ It is stricter than `evaluate_move` about completeness, on purpose:
 
 - an assignment naming an activity the problem does not contain is a blocking `ActivityDomain`
   conflict for each such activity — never a panic;
+- so is an assignment outside the activity's allowed window, a second assignment of the same
+  activity, and a list of resources or participants that lacks one the activity requires without a
+  choice. An assignment that lists no resources (or no participants) at all leaves them unstated,
+  and the required ones are taken as given;
 - a modeled activity without an assignment is a blocking `Unassigned` conflict, so a partial
   solution is explicit instead of silently accepted.
 
@@ -115,7 +119,7 @@ ones, best score delta first: "which activity could go into this free slot?".
 | `ChangeRequest` | Edit |
 | --- | --- |
 | `Move { activity, window }` | Moves the activity; the duration stays and the window must lie inside the activity's allowed window |
-| `Swap { first, second }` | Exchanges the windows of two activities of equal duration |
+| `Swap { first, second }` | Exchanges the windows of two activities of equal duration; each window must lie inside the other activity's allowed window |
 | `ReplaceResource { activity, from, to }` | Uses resource `to` instead of `from`; `to` must be a candidate of the requirement `from` fills |
 | `ReplaceParticipant { activity, from, to }` | Hands the activity from `from` to `to`; `to` must be a candidate of the same participant requirement |
 
@@ -178,7 +182,7 @@ let outcome = compiled.repair_with_outcome(&baseline, &RepairOptions {
     ..RepairOptions::default()
 });
 if outcome.outcome == schedulr::RepairOutcome::FellBackToSolve {
-    // Compilation failed; the result is a fresh solve, not a repair of the baseline.
+    // Compilation failed; the result is a fresh solve that kept only the frozen activities.
 }
 let repaired = outcome.result;
 ```
@@ -192,4 +196,6 @@ your own `Strong` rules compete with them through their weights.
 `repair` returns the same `SolveResult` as `repair_with_outcome(...).result`. If the
 stability-augmented problem does not compile (for example a baseline naming an activity the
 problem no longer contains), `repair_with_outcome` reports `RepairOutcome::FellBackToSolve`: the
-plain `repair` would otherwise present a fresh plan as if it were a repair.
+plain `repair` would otherwise present a fresh plan as if it were a repair. The fresh solve keeps
+to `time_limit`, `cancellation` and the `frozen` activities, and disregards the rest of the
+baseline.

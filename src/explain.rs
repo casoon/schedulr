@@ -207,7 +207,7 @@ impl CompiledProblem {
                     .collect::<Vec<_>>();
                 let demand = activity
                     .duration()
-                    .saturating_mul(u64::from(requirement.units()))
+                    .saturating_mul(u64::from(requirement.parallel_units()))
                     as f64
                     / candidates.len().max(1) as f64;
                 for resource in candidates {
@@ -287,10 +287,7 @@ impl CompiledProblem {
         else {
             return invalid_move(activity, "unknown activity");
         };
-        if proposed.duration() != Some(activity_model.duration())
-            || proposed.start < activity_model.allowed_window().start
-            || proposed.end > activity_model.allowed_window().end
-        {
+        if !activity_model.admits(proposed) {
             return invalid_move(activity, "proposed window is outside the activity domain");
         }
         let mut committed = self.internal.assignment_map(solution);
@@ -395,11 +392,11 @@ impl CompiledProblem {
                         .internal
                         .selected_participants
                         .get(activity)
-                        .is_some_and(|candidates| {
-                            candidates
-                                .iter()
-                                .any(|(participant, _)| participant == from)
-                                && candidates.iter().any(|(participant, _)| participant == to)
+                        .is_some_and(|slots| {
+                            slots.iter().any(|slot| {
+                                slot.iter().any(|(participant, _)| participant == from)
+                                    && slot.iter().any(|(participant, _)| participant == to)
+                            })
                         });
                     let Some(assignment) = working
                         .assignments
@@ -456,6 +453,15 @@ impl CompiledProblem {
                             solution,
                         );
                     }
+                    for (activity, window) in [(first, second_window), (second, first_window)] {
+                        if !self.internal.activities[activity].admits(*window) {
+                            return invalid_change(
+                                *activity,
+                                "proposed window is outside the activity domain",
+                                solution,
+                            );
+                        }
+                    }
                     updates.extend(self.window_updates(*first, *second_window));
                     updates.extend(self.window_updates(*second, *first_window));
                     continue;
@@ -469,10 +475,7 @@ impl CompiledProblem {
             else {
                 return invalid_change(activity, "unknown activity", solution);
             };
-            if window.duration() != Some(model.duration())
-                || window.start < model.allowed_window().start
-                || window.end > model.allowed_window().end
-            {
+            if !model.admits(window) {
                 return invalid_change(
                     activity,
                     "proposed window is outside the activity domain",
@@ -582,10 +585,7 @@ impl CompiledProblem {
                 else {
                     return refused(activity, "unknown activity", activity);
                 };
-                if window.duration() != Some(model.duration())
-                    || window.start < model.allowed_window().start
-                    || window.end > model.allowed_window().end
-                {
+                if !model.admits(*window) {
                     return refused(
                         activity,
                         "proposed window is outside the activity domain",

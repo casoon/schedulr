@@ -1,7 +1,7 @@
 use crate::batch::{StabilityAssignment, StabilityBaseline, compile_with_stability};
 use crate::{
     ActivityId, CancellationToken, CompiledProblem, ScoreLevel, ScoreRule, ScoreRuleKind, Solution,
-    SolveResult,
+    SolveOptions, SolveResult,
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -43,7 +43,9 @@ impl Default for RepairOptions {
 pub enum RepairOutcome {
     /// The large neighbourhood search ran from the baseline.
     Repaired,
-    /// Compilation failed and [`CompiledProblem::solve`] produced a fresh plan instead.
+    /// Compilation failed and a fresh solve produced the plan instead. It keeps to the time
+    /// limit, the cancellation token and the `frozen` activities, but to nothing else of the
+    /// baseline.
     FellBackToSolve,
 }
 
@@ -79,7 +81,7 @@ impl CompiledProblem {
                 weight: options.change_penalty,
                 kind: ScoreRuleKind::KeepStart(assignment.window.start),
             }));
-        let stability = StabilityBaseline {
+        let mut stability = StabilityBaseline {
             assignments: baseline
                 .assignments
                 .iter()
@@ -100,9 +102,18 @@ impl CompiledProblem {
             frozen: options.frozen.clone(),
         };
         let Ok(compiled) = compile_with_stability(&problem, Some(&stability)) else {
+            stability
+                .assignments
+                .retain(|activity, _| options.frozen.contains(activity));
+            let pinned = compile_with_stability(&self.problem, Some(&stability))
+                .expect("pinning variables of a problem that compiled cannot make it invalid");
             return RepairResult {
                 outcome: RepairOutcome::FellBackToSolve,
-                result: self.solve(),
+                result: pinned.solve_with(&SolveOptions {
+                    time_limit: Some(options.time_limit),
+                    cancellation_token: options.cancellation.clone(),
+                    ..SolveOptions::default()
+                }),
             };
         };
         let baseline_assignment = compiled.internal.assignment_map(baseline);

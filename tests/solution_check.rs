@@ -3,8 +3,8 @@
 
 use schedulr::{
     Activity, ActivityId, Assignment, CompiledProblem, Conflict, Participant,
-    ParticipantConflictPolicy, ParticipantId, Resource, ResourceId, ResourceRequirement,
-    SchedulingProblem, Solution, TimeWindow, compile,
+    ParticipantConflictPolicy, ParticipantId, ParticipantRequirement, Resource, ResourceId,
+    ResourceRequirement, SchedulingProblem, Solution, TimeWindow, compile,
 };
 use std::collections::BTreeSet;
 
@@ -265,5 +265,178 @@ fn a_schedule_putting_both_requirements_on_one_instance_is_still_rejected() {
     assert!(
         !check.is_feasible,
         "a schedule that resolves only one of two requirements must not pass"
+    );
+}
+
+fn people(count: u64) -> Vec<Participant> {
+    (1..=count)
+        .map(|id| Participant::new(ParticipantId(id), format!("person {id}")))
+        .collect()
+}
+
+/// Whatever the search returns must read back as the same plan: its own schedule checks out, at
+/// the score it was found with.
+fn assert_round_trip(problem: &SchedulingProblem) -> Solution {
+    let compiled = compile(problem).unwrap();
+    let solved = compiled.solve().solution.expect("fixture is feasible");
+    let check = compiled.check(&solved);
+    assert!(
+        check.is_feasible,
+        "the solver's own schedule is refused: {:?}",
+        check.hard_violations
+    );
+    assert_eq!(check.score, solved.score);
+    solved
+}
+
+/// Two requirements over the same people used to be read back as both people in both.
+#[test]
+fn a_schedule_choosing_two_people_from_one_pool_checks_out() {
+    let anyone = ParticipantRequirement::matching;
+    let problem = SchedulingProblem::new(
+        vec![],
+        people(3),
+        vec![
+            Activity::new(ActivityId(1), "pair", TimeWindow::new(0, 1), 1)
+                .with_participant_requirement(anyone())
+                .with_participant_requirement(anyone()),
+        ],
+    );
+    let solved = assert_round_trip(&problem);
+    assert_eq!(solved.assignments[0].participants.len(), 2);
+}
+
+/// Person 1 attends anyway and is also offered as a choice; the choice is somebody else.
+#[test]
+fn a_fixed_participant_is_not_read_as_the_chosen_one() {
+    let problem = SchedulingProblem::new(
+        vec![],
+        people(2),
+        vec![
+            Activity::new(ActivityId(1), "lesson", TimeWindow::new(0, 1), 1)
+                .with_participant(ParticipantId(1))
+                .with_participant_requirement(ParticipantRequirement::matching()),
+        ],
+    );
+    let solved = assert_round_trip(&problem);
+    assert_eq!(
+        solved.assignments[0].participants,
+        vec![ParticipantId(1), ParticipantId(2)]
+    );
+
+    // Person 1 alone leaves the choice open — a person is missing, not double-booked.
+    let alone = solution(vec![
+        Assignment::new(ActivityId(1), TimeWindow::new(0, 1)).with_participant(ParticipantId(1)),
+    ]);
+    assert!(!compile(&problem).unwrap().check(&alone).is_feasible);
+}
+
+/// The same for resources — and one with room for both may be the fixed and the chosen one.
+#[test]
+fn a_fixed_resource_is_told_apart_from_the_chosen_one() {
+    let problem = |capacity: u32| {
+        SchedulingProblem::new(
+            vec![
+                Resource::new(ResourceId(1), "first", capacity),
+                Resource::new(ResourceId(2), "second", 1),
+            ],
+            vec![],
+            vec![
+                Activity::new(ActivityId(1), "step", TimeWindow::new(0, 1), 1)
+                    .with_requirement(ResourceRequirement::new(ResourceId(1), 1))
+                    .with_requirement(ResourceRequirement::matching("resource", 1)),
+            ],
+        )
+    };
+    let solved = assert_round_trip(&problem(1));
+    assert_eq!(
+        solved.assignments[0].resources,
+        vec![ResourceId(1), ResourceId(2)]
+    );
+    assert_round_trip(&problem(2));
+
+    let only_first = solution(vec![
+        Assignment::new(ActivityId(1), TimeWindow::new(0, 1)).with_resource(ResourceId(1)),
+    ]);
+    let feasible = |capacity: u32| {
+        compile(&problem(capacity))
+            .unwrap()
+            .check(&only_first)
+            .is_feasible
+    };
+    assert!(feasible(2));
+    assert!(!feasible(1));
+}
+
+/// One activity in room 1 with person 1, allowed in `[0, 4)`.
+fn fixed_activity() -> CompiledProblem {
+    compile(&SchedulingProblem::new(
+        vec![
+            Resource::new(ResourceId(1), "A204", 1),
+            Resource::new(ResourceId(2), "B101", 1),
+        ],
+        people(2),
+        vec![
+            Activity::new(ActivityId(1), "lesson", TimeWindow::new(0, 4), 1)
+                .with_requirement(ResourceRequirement::new(ResourceId(1), 1))
+                .with_participant(ParticipantId(1)),
+        ],
+    ))
+    .unwrap()
+}
+
+fn domain_messages(assignments: Vec<Assignment>) -> Vec<String> {
+    let check = fixed_activity().check(&solution(assignments));
+    assert_eq!(check.is_feasible, check.hard_violations.is_empty());
+    for conflict in &check.hard_violations {
+        assert_eq!(conflict.constraint_name, "ActivityDomain");
+        assert_eq!(conflict.involved, vec![ActivityId(1)]);
+    }
+    check
+        .hard_violations
+        .into_iter()
+        .map(|conflict| conflict.message)
+        .collect()
+}
+
+#[test]
+fn a_window_outside_the_activity_domain_is_refused() {
+    for window in [TimeWindow::new(4, 5), TimeWindow::new(-1, 0)] {
+        assert_eq!(
+            domain_messages(vec![Assignment::new(ActivityId(1), window)]),
+            vec!["assigned window is outside the activity domain"]
+        );
+    }
+}
+
+#[test]
+fn a_missing_required_resource_or_participant_is_refused() {
+    let assignment = || Assignment::new(ActivityId(1), TimeWindow::new(0, 1));
+    assert_eq!(
+        domain_messages(vec![
+            assignment()
+                .with_resource(ResourceId(2))
+                .with_participant(ParticipantId(1))
+        ]),
+        vec!["required resource A204 is not assigned"]
+    );
+    assert_eq!(
+        domain_messages(vec![
+            assignment()
+                .with_resource(ResourceId(1))
+                .with_participant(ParticipantId(2))
+        ]),
+        vec!["required participant person 1 is not assigned"]
+    );
+    // Listing nobody and nothing leaves both unstated: the activity has them without a choice.
+    assert!(domain_messages(vec![assignment()]).is_empty());
+}
+
+#[test]
+fn a_second_assignment_of_one_activity_is_refused() {
+    let assignment = |start| Assignment::new(ActivityId(1), TimeWindow::new(start, start + 1));
+    assert_eq!(
+        domain_messages(vec![assignment(0), assignment(2)]),
+        vec!["activity is assigned more than once"]
     );
 }

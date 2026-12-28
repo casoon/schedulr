@@ -24,6 +24,10 @@ from the `ScheduleTemplate` (attached with `with_calendar` or `with_schedule_tem
 has the same index in every week. Use it when your application reasons about days itself, so it
 cannot drift from the solver's notion of a day.
 
+The rules on this page that count per bucket treat each window as a day of its own, so Monday of week
+A and Monday of week B are two days. The exception is `MaximumActiveBuckets`, which counts per index:
+the same day of every cycle is one bucket for it.
+
 Where a rule names an *entity*, it is an `EntityRef::Resource` or `EntityRef::Participant`. A
 resource counts the activities that require it (weighted by the requirement's units, where a
 load is measured), a participant the activities it attends. A `MaximumDailyLoad`, `MinimumBreak`
@@ -54,7 +58,7 @@ cost. Use the soft form when "as few long days as possible" is what you mean.
 
 | Rule | Builder | Meaning |
 | --- | --- | --- |
-| `MaximumDailyLoad` | `with_maximum_daily_load` | At most `limit` occupied units per bucket |
+| `MaximumDailyLoad` | `with_maximum_daily_load` | At most `limit` occupied units on every single day; without a schedule template, over the whole horizon |
 | `MinimumBreak` | `with_minimum_break` | At least `min_distance` between the starts of any two of the entity's activities |
 | `MaximumActiveBuckets` | `with_maximum_active_buckets` | Active (anything at all) in at most `limit` buckets — "on at most four days" |
 
@@ -64,7 +68,8 @@ cost. Use the soft form when "as few long days as possible" is what you mean.
 `MinimumBreak` measures between start values. For a real free gap after a one-hour activity, add
 the hour: a 30-minute break after a 60-minute session is `min_distance: 90` in minutes. Unlike a
 `BreakTemplate`, which blocks a fixed window of the calendar, it constrains the relative placement
-of one entity's activities.
+of one entity's activities. It applies to every activity the entity ends up with, whether named there
+or chosen from several candidates.
 
 `MaximumActiveBuckets` leaves the choice of free days to the search; to fix *which* day is free,
 block it with `with_blocked_window` (see [Calendars and availability](../calendars/)).
@@ -107,7 +112,7 @@ These rules take a list of activities, typically every occurrence of one course.
 
 | Rule | Builder | Meaning |
 | --- | --- | --- |
-| `MaximumBucketStarts` | `with_maximum_bucket_starts` | At most `limit` of the activities *start* in one bucket — "at most one lesson of this course per day" |
+| `MaximumBucketStarts` | `with_maximum_bucket_starts` | At most `limit` of the activities *start* on any single day — "at most one lesson of this course per day" |
 | `MaximumDistinctPerBucket` | `with_distinct_per_bucket` | At most `limit` of the `groups` (each inner list is one group) start in one bucket — "at most five different subjects a day" |
 | `BucketLoadPattern` | `with_bucket_load_pattern` | The blocks the activities form must match one of the `allowed` shapes |
 | `ConsecutiveRunLimit` | `with_consecutive_run_limit` | Every unit a back-to-back run is longer than `max_run` costs `weight` (always a preference) |

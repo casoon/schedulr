@@ -1,10 +1,11 @@
-use crate::batch::build_internal;
+use crate::batch::{InternalCompiled, build_internal};
 use crate::model::{
     Activity, ActivityId, Assignment, Conflict, ConflictSeverity, EntityRef, Participant,
     ParticipantId, ProposedActivity, Resource, ResourceId, ResourcePool, ResourcePoolId,
     ResourceRequirement,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use unifier::VariableId;
 use unifier::constraint::Assignment as UnifierAssignment;
 
 /// In-memory snapshot used for synchronous single-activity feasibility checks.
@@ -13,10 +14,26 @@ pub struct SchedulingState {
     resources: BTreeMap<ResourceId, Resource>,
     participants: BTreeMap<ParticipantId, Participant>,
     resource_pools: BTreeMap<ResourcePoolId, ResourcePool>,
-    committed: BTreeMap<ActivityId, (Activity, Assignment)>,
+    committed: BTreeMap<ActivityId, Committed>,
     activities_by_resource: BTreeMap<ResourceId, BTreeSet<ActivityId>>,
     activities_by_participant: BTreeMap<ParticipantId, BTreeSet<ActivityId>>,
     next_activity_id: u64,
+}
+
+/// A committed activity with the resources it was given.
+#[derive(Debug)]
+struct Committed {
+    activity: Activity,
+    assignment: Assignment,
+    /// The resource and parallel units each requirement booked — what `assignment.resources`
+    /// condenses to a set.
+    booked: Vec<(ResourceId, u32)>,
+}
+
+/// A proposal that fits: the resource each of its requirements gets, and the advisory conflicts.
+struct Accepted {
+    booked: Vec<(ResourceId, u32)>,
+    warnings: Vec<Conflict>,
 }
 
 impl SchedulingState {
@@ -46,20 +63,31 @@ impl SchedulingState {
     }
 
     /// Evaluates one create or move operation without invoking a solver.
+    ///
+    /// A requirement naming a pool, a type or candidates fits if one of the matching resources is
+    /// free; if none is, the conflicts of every candidate are reported. Committed activities keep
+    /// the resources they were given.
     pub fn check_feasibility(&self, proposal: &ProposedActivity) -> Vec<Conflict> {
+        match self.evaluate(proposal) {
+            Ok(accepted) => accepted.warnings,
+            Err(conflicts) => conflicts,
+        }
+    }
+
+    fn evaluate(&self, proposal: &ProposedActivity) -> Result<Accepted, Vec<Conflict>> {
         let activity_id = proposal
             .excluded_activity()
             .unwrap_or(ActivityId(self.next_activity_id));
         if let Some(excluded) = proposal.excluded_activity()
             && !self.committed.contains_key(&excluded)
         {
-            return vec![model_conflict(format!(
+            return Err(vec![model_conflict(format!(
                 "Cannot exclude unknown activity {excluded}"
-            ))];
+            ))]);
         }
 
         let Some(duration) = proposal.window().duration() else {
-            return vec![model_conflict("Activity time window is invalid")];
+            return Err(vec![model_conflict("Activity time window is invalid")]);
         };
         let mut proposed_activity =
             Activity::new(activity_id, proposal.name(), proposal.window(), duration);
@@ -86,14 +114,12 @@ impl SchedulingState {
         if let Some(excluded) = proposal.excluded_activity() {
             relevant.remove(&excluded);
         }
-        let existing: Vec<&(Activity, Assignment)> = relevant
+        let existing: Vec<&Committed> = relevant
             .iter()
             .filter_map(|activity| self.committed.get(activity))
             .collect();
-        let mut activities: Vec<Activity> = existing
-            .iter()
-            .map(|(activity, assignment)| copy_activity_with_window(activity, assignment.window))
-            .collect();
+        let mut activities: Vec<Activity> =
+            existing.iter().map(|booked| as_booked(booked)).collect();
         activities.push(proposed_activity);
 
         let resources: Vec<Resource> = self.resources.values().cloned().collect();
@@ -103,40 +129,64 @@ impl SchedulingState {
         {
             Ok(compiled) => compiled,
             Err(error) => {
-                return error
+                return Err(error
                     .messages()
                     .iter()
                     .cloned()
                     .map(model_conflict)
-                    .collect();
+                    .collect());
             }
         };
 
         let mut committed = UnifierAssignment::new();
-        for (activity, assignment) in existing {
-            let (start, end) = compiled.variables_for(activity.id());
-            committed.insert(start, assignment.window.start);
-            committed.insert(end, assignment.window.end);
+        for existing in existing {
+            let (start, end) = compiled.variables_for(existing.activity.id());
+            committed.insert(start, existing.assignment.window.start);
+            committed.insert(end, existing.assignment.window.end);
+        }
+        // A moved activity keeps its resource where it can.
+        let current: BTreeSet<ResourceId> = self
+            .committed
+            .get(&activity_id)
+            .map(|committed| committed.assignment.resources.iter().copied().collect())
+            .unwrap_or_default();
+        let mut slots = compiled
+            .selected_resources
+            .get(&activity_id)
+            .cloned()
+            .unwrap_or_default();
+        for slot in &mut slots {
+            slot.sort_by_key(|(resource, _)| !current.contains(resource));
         }
         let (start, end) = compiled.variables_for(activity_id);
-        compiled.check_incremental(
-            &committed,
-            &[
-                (start, proposal.window().start),
-                (end, proposal.window().end),
-            ],
-        )
+        let mut proposed = vec![
+            (start, proposal.window().start),
+            (end, proposal.window().end),
+        ];
+        let mut chosen = Vec::new();
+        let warnings = choose_resources(&compiled, &committed, &slots, &mut proposed, &mut chosen)?;
+
+        let mut chosen = chosen.into_iter();
+        let booked = proposal
+            .requirements()
+            .iter()
+            .map(|requirement| {
+                let resource = requirement
+                    .exact_resource()
+                    .or_else(|| chosen.next())
+                    .expect("every flexible requirement got a resource");
+                (resource, requirement.parallel_units())
+            })
+            .collect();
+        Ok(Accepted { booked, warnings })
     }
 
     /// Commits a proposal when it has no blocking conflicts. Advisory conflicts do not block.
+    ///
+    /// The activity's [`Assignment`] names the resource each requirement was given (see
+    /// [`Self::assignment`]); it stays booked until the activity is moved or cancelled.
     pub fn commit(&mut self, proposal: ProposedActivity) -> Result<ActivityId, Vec<Conflict>> {
-        let conflicts = self.check_feasibility(&proposal);
-        if conflicts
-            .iter()
-            .any(|conflict| conflict.severity == ConflictSeverity::Blocking)
-        {
-            return Err(conflicts);
-        }
+        let Accepted { booked, .. } = self.evaluate(&proposal)?;
 
         let activity_id = proposal
             .excluded_activity()
@@ -152,13 +202,24 @@ impl SchedulingState {
         for requirement in proposal.requirements() {
             activity = activity.with_requirement(requirement.clone());
         }
-        if let Some((old_activity, _)) = self.committed.remove(&activity_id) {
-            self.remove_from_indexes(&old_activity);
+        let mut assignment = Assignment::new(activity_id, proposal.window());
+        assignment.resources = booked.iter().map(|&(resource, _)| resource).collect();
+        assignment.resources.sort_unstable();
+        assignment.resources.dedup();
+        assignment.participants = proposal.participants().to_vec();
+        assignment.participants.sort_unstable();
+        assignment.participants.dedup();
+        if let Some(previous) = self.committed.remove(&activity_id) {
+            self.remove_from_indexes(&previous.assignment);
         }
-        self.add_to_indexes(&activity);
+        self.add_to_indexes(&assignment);
         self.committed.insert(
             activity_id,
-            (activity, Assignment::new(activity_id, proposal.window())),
+            Committed {
+                activity,
+                assignment,
+                booked,
+            },
         );
         if proposal.excluded_activity().is_none() {
             self.next_activity_id = self.next_activity_id.saturating_add(1);
@@ -168,22 +229,28 @@ impl SchedulingState {
 
     pub fn cancel(&mut self, activity: ActivityId) -> Option<(Activity, Assignment)> {
         let committed = self.committed.remove(&activity)?;
-        self.remove_from_indexes(&committed.0);
-        Some(committed)
+        self.remove_from_indexes(&committed.assignment);
+        Some((committed.activity, committed.assignment))
     }
 
     pub fn activity(&self, activity: ActivityId) -> Option<&Activity> {
-        self.committed.get(&activity).map(|(activity, _)| activity)
+        self.committed
+            .get(&activity)
+            .map(|committed| &committed.activity)
     }
 
     pub fn assignment(&self, activity: ActivityId) -> Option<&Assignment> {
         self.committed
             .get(&activity)
-            .map(|(_, assignment)| assignment)
+            .map(|committed| &committed.assignment)
     }
 
     pub fn proposal_for(&self, activity: ActivityId) -> Option<ProposedActivity> {
-        let (activity, assignment) = self.committed.get(&activity)?;
+        let Committed {
+            activity,
+            assignment,
+            ..
+        } = self.committed.get(&activity)?;
         let mut proposal =
             ProposedActivity::new(activity.name(), assignment.window).excluding(activity.id());
         for &participant in activity.participants() {
@@ -203,34 +270,30 @@ impl SchedulingState {
         self.committed.is_empty()
     }
 
-    fn add_to_indexes(&mut self, activity: &Activity) {
-        for requirement in activity.requirements() {
-            for resource in self.matching_resources(requirement) {
-                self.activities_by_resource
-                    .entry(resource)
-                    .or_default()
-                    .insert(activity.id());
-            }
+    fn add_to_indexes(&mut self, assignment: &Assignment) {
+        for &resource in &assignment.resources {
+            self.activities_by_resource
+                .entry(resource)
+                .or_default()
+                .insert(assignment.activity);
         }
-        for &participant in activity.participants() {
+        for &participant in &assignment.participants {
             self.activities_by_participant
                 .entry(participant)
                 .or_default()
-                .insert(activity.id());
+                .insert(assignment.activity);
         }
     }
 
-    fn remove_from_indexes(&mut self, activity: &Activity) {
-        for requirement in activity.requirements() {
-            for resource in self.matching_resources(requirement) {
-                if let Some(activities) = self.activities_by_resource.get_mut(&resource) {
-                    activities.remove(&activity.id());
-                }
+    fn remove_from_indexes(&mut self, assignment: &Assignment) {
+        for resource in &assignment.resources {
+            if let Some(activities) = self.activities_by_resource.get_mut(resource) {
+                activities.remove(&assignment.activity);
             }
         }
-        for participant in activity.participants() {
+        for participant in &assignment.participants {
             if let Some(activities) = self.activities_by_participant.get_mut(participant) {
-                activities.remove(&activity.id());
+                activities.remove(&assignment.activity);
             }
         }
     }
@@ -262,13 +325,61 @@ impl SchedulingState {
     }
 }
 
-fn copy_activity_with_window(activity: &Activity, window: crate::TimeWindow) -> Activity {
-    let mut copy = Activity::new(activity.id(), activity.name(), window, activity.duration());
+/// Gives each of `slots` the first resource that adds no blocking conflict to `proposed`, and
+/// returns the advisory conflicts left. If no choice fits, the conflicts of everything tried are
+/// returned.
+fn choose_resources(
+    compiled: &InternalCompiled,
+    committed: &UnifierAssignment,
+    slots: &[Vec<(ResourceId, VariableId)>],
+    proposed: &mut Vec<(VariableId, i64)>,
+    chosen: &mut Vec<ResourceId>,
+) -> Result<Vec<Conflict>, Vec<Conflict>> {
+    let conflicts = compiled.check_incremental(committed, proposed);
+    if conflicts
+        .iter()
+        .any(|conflict| conflict.severity == ConflictSeverity::Blocking)
+    {
+        return Err(conflicts);
+    }
+    let Some((slot, rest)) = slots.split_first() else {
+        return Ok(conflicts);
+    };
+    let mut refused: Vec<Conflict> = Vec::new();
+    for &(resource, presence) in slot {
+        proposed.push((presence, 1));
+        chosen.push(resource);
+        match choose_resources(compiled, committed, rest, proposed, chosen) {
+            Ok(warnings) => return Ok(warnings),
+            Err(conflicts) => {
+                for conflict in conflicts {
+                    if !refused.contains(&conflict) {
+                        refused.push(conflict);
+                    }
+                }
+            }
+        }
+        proposed.pop();
+        chosen.pop();
+    }
+    Err(refused)
+}
+
+/// The committed activity as it stands: in its window, requiring exactly the resources it was
+/// given.
+fn as_booked(committed: &Committed) -> Activity {
+    let activity = &committed.activity;
+    let mut copy = Activity::new(
+        activity.id(),
+        activity.name(),
+        committed.assignment.window,
+        activity.duration(),
+    );
     for &participant in activity.participants() {
         copy = copy.with_participant(participant);
     }
-    for requirement in activity.requirements() {
-        copy = copy.with_requirement(requirement.clone());
+    for &(resource, units) in &committed.booked {
+        copy = copy.with_requirement(ResourceRequirement::new(resource, units));
     }
     copy
 }

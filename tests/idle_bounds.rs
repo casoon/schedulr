@@ -2,8 +2,8 @@
 //! per long gap (timbra plan/69, package A).
 
 use schedulr::{
-    Activity, ActivityId, EntityRef, IdleBounds, Participant, ParticipantId, SchedulingProblem,
-    ScoreLevel, Solution, TimeWindow, compile,
+    Activity, ActivityId, DayTemplate, EntityRef, IdleBounds, Participant, ParticipantId,
+    ScheduleTemplate, SchedulingProblem, ScoreLevel, SlotTemplate, Solution, TimeWindow, compile,
 };
 
 const PERSON: ParticipantId = ParticipantId(1);
@@ -84,5 +84,32 @@ fn a_long_gap_is_split() {
         free == 1 || free == 2,
         "the free lesson at {free} leaves a long gap"
     );
+    assert_eq!(solution.score.medium, 0);
+}
+
+/// Monday of the next week is another bucket: the week in between is not free time.
+#[test]
+fn the_time_between_two_cycles_is_no_gap() {
+    let day = (0..5).fold(DayTemplate::new(0), |day, slot| {
+        day.with_slot(SlotTemplate::new(format!("s{slot}"), slot, 1))
+    });
+    let problem = SchedulingProblem::new(
+        vec![],
+        vec![Participant::new(PERSON, "P")],
+        vec![lesson(1, 0, 1), lesson(2, 2, 3), lesson(3, 20, 21)],
+    )
+    .with_schedule_template(ScheduleTemplate::new(20).with_day(day))
+    .with_idle_bounds(
+        IdleBounds::new(
+            "free periods",
+            ScoreLevel::Medium,
+            EntityRef::Participant(PERSON),
+            1,
+            1,
+            1,
+        )
+        .with_long_gaps(2, 5),
+    );
+    let solution = compile(&problem).unwrap().solve().solution.unwrap();
     assert_eq!(solution.score.medium, 0);
 }

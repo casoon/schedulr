@@ -1,8 +1,8 @@
 [package]
 name = "schedulr"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 description = "Scheduling framework (activity/resource/interval DSL) built on unifier"
 license = "MIT"
 repository = "https://github.com/casoon/schedulr"

@@ -405,3 +405,34 @@ fn conflicts_in_place_refuse_an_activity_the_solution_does_not_assign() {
         "ActivityDomain"
     );
 }
+
+/// A swap is two moves: each activity has to be allowed where the other one was.
+#[test]
+fn a_swap_out_of_the_allowed_window_is_refused_like_the_move() {
+    let requirement = ResourceRequirement::matching("room", 1);
+    let compiled = compile(&SchedulingProblem::new(
+        vec![Resource::new(ResourceId(1), "A204", 1).with_type("room")],
+        vec![],
+        vec![
+            Activity::new(ActivityId(1), "Maths 10A", TimeWindow::new(0, 1), 1)
+                .with_requirement(requirement.clone()),
+            Activity::new(ActivityId(2), "German 10B", TimeWindow::new(0, 4), 1)
+                .with_requirement(requirement),
+        ],
+    ))
+    .unwrap();
+
+    for (first, second) in [(1, 2), (2, 1)] {
+        let swapped = compiled.evaluate_changes(
+            &baseline(),
+            &[ChangeRequest::Swap {
+                first: ActivityId(first),
+                second: ActivityId(second),
+            }],
+        );
+        assert!(!swapped.is_feasible);
+        assert_eq!(swapped.hard_violations[0].constraint_name, "ActivityDomain");
+        assert_eq!(swapped.hard_violations[0].involved, vec![ActivityId(1)]);
+        assert_eq!(swapped.candidate, baseline());
+    }
+}

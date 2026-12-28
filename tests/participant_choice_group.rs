@@ -202,3 +202,98 @@ fn a_split_choice_is_a_named_conflict_in_evaluate_changes() {
         evaluation.hard_violations
     );
 }
+
+fn grouped(participants: u64, activities: Vec<Activity>) -> SchedulingProblem {
+    let ids = activities.iter().map(Activity::id).collect();
+    SchedulingProblem::new(
+        vec![],
+        (1..=participants)
+            .map(|id| Participant::new(ParticipantId(id), format!("Teacher {id}")))
+            .collect(),
+        activities,
+    )
+    .with_participant_choice_group(ParticipantChoiceGroup::new(ids))
+}
+
+fn plan(chosen: [&[u64]; 2]) -> Solution {
+    Solution {
+        assignments: chosen
+            .iter()
+            .enumerate()
+            .map(|(index, participants)| {
+                let start = index as i64;
+                let mut assignment = Assignment::new(
+                    ActivityId(start as u64 + 1),
+                    TimeWindow::new(start, start + 1),
+                );
+                assignment.participants =
+                    participants.iter().map(|&id| ParticipantId(id)).collect();
+                assignment
+            })
+            .collect(),
+        score: Default::default(),
+        score_components: vec![],
+    }
+}
+
+/// With {1, 2} and {2, 3} only teacher 2 can carry both. Picking 1 and 3 leaves the shared
+/// candidate alike in both activities — unchosen — and used to pass as an agreement.
+#[test]
+fn a_candidate_only_one_activity_has_is_no_agreement() {
+    let compiled = compile(&grouped(
+        3,
+        vec![activity(1, &[1, 2]), activity(2, &[2, 3])],
+    ))
+    .unwrap();
+
+    let solution = compiled.solve().solution.expect("teacher 2 can do both");
+    for assignment in &solution.assignments {
+        assert_eq!(assignment.participants, vec![ParticipantId(2)]);
+    }
+
+    assert!(compiled.check(&plan([&[2], &[2]])).is_feasible);
+    let split = compiled.check(&plan([&[1], &[3]]));
+    assert!(!split.is_feasible);
+    assert_eq!(
+        split.hard_violations[0].constraint_name,
+        "ParticipantChoiceGroup"
+    );
+    assert_eq!(
+        split.hard_violations[0].involved,
+        vec![ActivityId(1), ActivityId(2)]
+    );
+}
+
+/// If the only shared candidate has no time, there is no plan — not one with two teachers.
+#[test]
+fn the_group_is_infeasible_when_the_shared_candidate_is_unavailable() {
+    let mut problem = grouped(3, vec![activity(1, &[1, 2]), activity(2, &[2, 3])]);
+    problem.participants[1] =
+        Participant::new(ParticipantId(2), "Teacher 2").with_unavailable_range(0, 1);
+    assert_eq!(
+        compile(&problem).unwrap().solve().status,
+        SolveStatus::Infeasible
+    );
+}
+
+/// Every requirement counts, not just the first: both activities need a teacher (1, 2) and an
+/// assistant (3, 4), and the assistants have to agree as well.
+#[test]
+fn the_group_covers_every_requirement_of_its_activities() {
+    let staffed = |id: u64| {
+        activity(id, &[1, 2]).with_participant_requirement(
+            ParticipantRequirement::matching()
+                .with_candidate(ParticipantId(3))
+                .with_candidate(ParticipantId(4)),
+        )
+    };
+    let compiled = compile(&grouped(4, vec![staffed(1), staffed(2)])).unwrap();
+
+    let solution = compiled.solve().solution.expect("a plan exists");
+    assert_eq!(
+        solution.assignments[0].participants,
+        solution.assignments[1].participants
+    );
+    assert!(compiled.check(&plan([&[1, 3], &[1, 3]])).is_feasible);
+    assert!(!compiled.check(&plan([&[1, 3], &[1, 4]])).is_feasible);
+}

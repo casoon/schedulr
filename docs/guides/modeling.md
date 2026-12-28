@@ -97,7 +97,10 @@ let problem = problem.with_participant_choice_group(ParticipantChoiceGroup::new(
 ```
 
 Each activity of the group needs a participant requirement chosen by the solver, and their
-candidate sets must share at least one participant; otherwise `compile` fails.
+candidate sets must share at least one participant; otherwise `compile` fails. Only a shared
+candidate can be chosen for all of them. With several participant requirements per activity, the
+group agrees on every candidate all its activities share; a candidate only some of them have can
+still fill another requirement.
 
 ## Recurring activities
 
@@ -129,6 +132,7 @@ exact or resolved by the solver:
 | Constructor | The solver uses |
 | --- | --- |
 | `ResourceRequirement::new(id, units)` | exactly this resource |
+| `ResourceRequirement::for_dimension(id, dimension, units)` | exactly this resource, which must have at least `units` of the named dimension; the activity occupies one parallel unit of it |
 | `ResourceRequirement::matching(type, units)` | one resource of this type |
 | `ResourceRequirement::from_pool(pool, units)` | one resource from this pool |
 

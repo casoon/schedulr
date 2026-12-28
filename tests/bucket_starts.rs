@@ -100,3 +100,39 @@ fn a_block_counts_once_not_by_its_length() {
     ));
     assert_eq!(days_used(&problem), vec![0, 1, 2]);
 }
+
+/// The same day of two cycles is two days: six lessons fit two cycles of three days at one start
+/// each, but two lessons do not fit one day of the second cycle.
+#[test]
+fn every_day_of_every_cycle_has_its_own_limit() {
+    let ids: Vec<ActivityId> = (1..=6).map(ActivityId).collect();
+    let activities = ids
+        .iter()
+        .map(|&id| Activity::new(id, "lesson", TimeWindow::new(0, 24), 1))
+        .collect();
+    let two_cycles = SchedulingProblem::new(vec![], vec![], activities)
+        .with_schedule_template(three_days())
+        .with_maximum_bucket_starts(MaximumBucketStarts::new(ids, 1));
+    assert_eq!(days_used(&two_cycles), vec![0, 1, 2, 3, 4, 5]);
+
+    let pinned_to_one_day = SchedulingProblem::new(
+        vec![],
+        vec![],
+        [1, 2]
+            .map(|id| Activity::new(ActivityId(id), "lesson", TimeWindow::new(12, 16), 1))
+            .to_vec(),
+    )
+    .with_schedule_template(three_days())
+    .with_maximum_bucket_starts(MaximumBucketStarts::new(
+        vec![ActivityId(1), ActivityId(2)],
+        1,
+    ));
+    assert_eq!(
+        compile(&pinned_to_one_day)
+            .expect("compiles")
+            .solve()
+            .status,
+        SolveStatus::Infeasible,
+        "a day of the second cycle keeps its limit"
+    );
+}

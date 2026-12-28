@@ -35,14 +35,14 @@ for conflict in compiled.explain(&result) {
     <Install
       commands={[
         { label: 'cargo', command: 'cargo add schedulr' },
-        { label: 'Cargo.toml', command: 'schedulr = "0.14"' },
+        { label: 'Cargo.toml', command: 'schedulr = "0.15"' },
       ]}
     />
     <Badges>
       <Badge>MIT</Badge>
       {config.version && <Badge>crates.io {config.version}</Badge>}
-      <Badge>Rust 1.87+</Badge>
-      <Badge>built on unifier 0.6</Badge>
+      <Badge>Rust 1.88+</Badge>
+      <Badge>built on unifier 0.7</Badge>
     </Badges>
     <picture slot="output" class="terminal-demo">
       <source media="(max-width: 640px)" srcset={workshopNarrowSvg} width="444" height="278" />

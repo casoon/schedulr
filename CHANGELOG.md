@@ -9,6 +9,30 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
+### Breaking
+
+- **Checking:** `check` refuses windows outside an activity's domain, activities assigned twice and
+  missing required resources or participants; `ChangeRequest::Swap` refuses windows the other
+  activity may not take. Details:
+  [analysis and repair](https://casoon.github.io/schedulr/docs/guides/analysis-and-repair/#check).
+- **Conflicts:** `ParticipantConflictPolicy` decides only about double-booked participants. A broken
+  hard rule about a person is blocking under either policy; see
+  [conflicts](https://casoon.github.io/schedulr/docs/reference/conflicts/).
+- **Dependencies:** schedulr builds on `unifier` 0.7 instead of 0.6; `conflicts_in_place` uses
+  its `ValidatedGraph::check_adjacent`.
+- **Day rules:** `MaximumDailyLoad` and `MaximumBucketStarts` limit every single day instead of
+  adding up the same day of all cycles. Plans over several cycles may carry more than before; with a
+  24-hour cycle the limit no longer covers the whole horizon. Details:
+  [day and bucket rules](https://casoon.github.io/schedulr/docs/guides/day-rules/#buckets).
+- **Model:** `compile` refuses a resource requirement above the capacity of the resource it names, and
+  `ResourceRequirement::for_dimension` checks its dimension. Several requirements naming the same
+  resource add up.
+- **Model:** `SchedulingProblem` has the new public fields `participant_cost_goals` and
+  `load_limit_goals`; code that writes it as a struct literal instead of calling
+  `SchedulingProblem::new` has to set them.
+
 ### Added
 
 - **Explaining:** `CompiledProblem::conflicts_in_place` answers for many activities at once what
@@ -21,10 +45,11 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ### Changed
 
-- **Pages:** the footer links the matching CASOON service page.
-- **Contributors:** the crate is published to crates.io from a tag workflow (`release-crates.yml`) through Trusted Publishing, after approval in the `crates-io` environment.
-- **Dependencies:** schedulr builds on `unifier` 0.7 instead of 0.6; `conflicts_in_place` uses
-  its `ValidatedGraph::check_adjacent`.
+- **Booking:** `SchedulingState` books a concrete resource for a pool, type or candidate
+  requirement and lists it, with the participants, in `assignment(id)`; see
+  [booking single activities](https://casoon.github.io/schedulr/docs/guides/booking-desk/).
+- **Dependencies:** the minimum supported Rust version is stated as 1.88, which the code and
+  `pathwise` already needed, instead of 1.87.
 - **Explain:** `feasibility_percent` is the headroom of the most loaded bottleneck (100 minus the
   highest utilisation, limited to 0..100) instead of 100 divided by it, so it drops below 10 once a
   resource is more than 90 percent booked; see
@@ -34,13 +59,27 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
   full quickstart code lives in the
   [documentation](https://casoon.github.io/schedulr/docs/getting-started/quickstart/).
 - **Website:** the project site uses the current shared theme (0.30.4); the footer follows the page
-  language.
+  language and links the matching CASOON service page.
+- **Contributors:** the crate is published to crates.io from a tag workflow (`release-crates.yml`) through Trusted Publishing, after approval in the `crates-io` environment.
 
 ### Fixed
 
+- **Booking:** `SchedulingState` no longer books the same resource twice when it is requested through
+  a pool, a type or candidates.
+- **Checking:** `check` accepts valid plans in which two requirements of an activity share a pool, or
+  a fixed resource or participant is also a candidate.
+- **Day rules:** `MinimumBreak` also applies to activities a resource or participant is chosen for.
 - **Explain:** `analyze` spreads demand over candidate resources and participants as exact
   shares instead of rounding each share up, so a one-slot activity with many candidate rooms no
   longer counts as a full slot in every one of them.
+- **Goals:** idle time, `SpreadActivityOverDays` and `ConsecutiveRunLimit` treat the same day of two
+  cycles as two days, so the time between them is no longer a gap.
+- **Goals:** `MinimizeGroupIdle` counts activities whose group member is chosen by the solver.
+- **Model:** a `ParticipantChoiceGroup` always agrees on one participant, also when its activities
+  have different candidates or several participant requirements.
+- **Repair:** `repair` keeps and freezes activities with several requirements over one pool, at no
+  stability cost for an unchanged plan.
+- **Repair:** the fallback to a fresh solve respects `time_limit`, `cancellation` and `frozen`.
 
 ## [0.14.0] - 2026-10-24
 

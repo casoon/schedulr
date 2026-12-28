@@ -17,11 +17,13 @@ problems as `Conflict` values:
 | `entity` | The `Resource`, `Participant` or `Activity` concerned, if any |
 | `message` | Readable text, prefixed with the resource or participant name |
 
-Conflicts on resources are `Blocking`. Conflicts on participants are `Advisory` by default: a
-booking desk may accept them. Batch `solve` still treats participant double-booking as a hard
-constraint and never returns a plan with it. A problem that cannot tolerate a double-booked person
-says so with `ParticipantConflictPolicy::Blocking` — then a participant conflict is reported
-exactly like a resource conflict (a timetable does this: one teacher cannot be in two lessons).
+Every conflict is `Blocking` except one kind: a double-booked participant is `Advisory` by default,
+because a booking desk may accept it. Batch `solve` still treats participant double-booking as a
+hard constraint and never returns a plan with it. A problem that cannot tolerate a double-booked
+person says so with `ParticipantConflictPolicy::Blocking` — then that conflict is reported exactly
+like a resource conflict (a timetable does this: one teacher cannot be in two lessons). The policy
+covers nothing else: a broken hard rule about a person, such as a `DayRule` or an absence, blocks
+under either policy.
 
 ```rust
 let problem = SchedulingProblem::new(resources, participants, activities)
@@ -39,15 +41,16 @@ let problem = SchedulingProblem::new(resources, participants, activities)
 | `Equal` | A `SameStart`, `Consecutive` or `FixedOffset` relation is violated (including the instances of a recurring activity) |
 | `PeriodicValues` | A start lies outside the slot calendar or on an exception |
 | `ForbiddenValues` | A start lies in an unavailable range of a resource or participant |
-| `ParticipantChoiceGroup` | A participant choice group gets a selection it does not allow |
+| `ParticipantChoiceGroup` | The activities of a participant choice group do not choose the same participant |
 | `MaximumBucketLoad` | A `MaximumDailyLoad` or `MaximumBucketStarts` limit is exceeded |
 | `BucketBlockPattern` | A bucket's occupancy does not match its `BucketLoadPattern` |
 | `MaximumActiveBuckets` | An entity is active in more buckets than `MaximumActiveBuckets` allows |
-| `MinimumDistance`, `MinimumBreak` | Two activities are closer than a `MinimumBreak` requires |
+| `MinimumDistance` | Two activities an entity has without a choice are closer than a `MinimumBreak` requires |
+| `MinimumBreak` | The same, where the entity was chosen for at least one of the activities |
 | `MinimumDailyLoad`, `MaximumDailySpan`, `MinimumGapBetweenBuckets`, `FreeRunWithin`, `MaximumOccupancyAtOffsets` | A `DayRule` of the matching `DayRuleKind` is violated |
 | `MaximumDistinctPerBucket` | More distinct groups start in one bucket than the limit allows |
 | `Model` | `SchedulingState` received invalid input, for example an unknown activity to exclude |
-| `ActivityDomain` | `evaluate_move` got an unknown activity or a window outside the activity's domain, or `check` got an assignment for an activity the problem does not contain |
+| `ActivityDomain` | A change names an unknown activity or a window outside the activity's domain, or `check` got an assignment that is wrong by itself, see [check](../../guides/analysis-and-repair/#check) |
 | `Unassigned` | `check` found a modeled activity without an assignment in the solution |
 
 Only hard rules raise conflicts. A rule made soft with `.soft(...)`, a `ConsecutiveRunLimit`
@@ -72,6 +75,8 @@ Advisory NoOverlap [a1, a2]: Chris: Intervals [9, 11) and [10, 12) overlap
   duration 0);
 - unknown resources, participants, groups, pools or subgroups in activities, memberships and pools;
 - a zero-unit resource requirement;
+- requirements naming a resource that together demand more units, or more of a named dimension, than
+  it has;
 - a requirement with no matching resource or participant;
 - a participant group cycle;
 - a schedule template with a cycle length of 0 or less, or without any slot;
