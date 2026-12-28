@@ -9,6 +9,8 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-28
+
 ### Changed
 
 - **Repair:** `repair` stays closer to the baseline in full plans with activities tied by `SameStart`
