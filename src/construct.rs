@@ -155,9 +155,27 @@ impl InternalCompiled {
         // closures, breaks and day boundaries.
         let mut allowed: BTreeMap<ActivityId, Vec<i64>> = BTreeMap::new();
         for (&activity, &(start, _)) in &self.variables {
-            let values = domains.get(&start)?.values();
+            let mut values = domains.get(&start)?.values();
             if values.is_empty() {
                 return None;
+            }
+            // On a long horizon the propagation leaves closed starts in the middle of a domain.
+            // They would count as places next to what somebody already has.
+            if !self.hole_rules.is_empty() {
+                let calendar: Vec<_> = self
+                    .graph
+                    .constraints_for_variable(start)
+                    .iter()
+                    .filter_map(|&id| self.graph.get_constraint(id))
+                    .filter(|rule| rule.scope() == [start])
+                    .collect();
+                let open = |&value: &i64| {
+                    let alone = HashMap::from([(start, value)]);
+                    calendar.iter().all(|rule| rule.is_satisfied(&alone))
+                };
+                if values.iter().any(open) {
+                    values.retain(open);
+                }
             }
             allowed.insert(activity, values);
         }

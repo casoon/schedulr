@@ -3,12 +3,12 @@
 //! judges a plan.
 
 use schedulr::{
-    Activity, ActivityId, Assignment, ChangeRequest, CompiledProblem, Conflict, ConflictSeverity,
-    DayBounds, DayTemplate, EntityRef, Participant, ParticipantGroup, ParticipantGroupId,
-    ParticipantId, ParticipantRequirement, ProposedActivity, RepairOptions, Resource, ResourceId,
-    ResourceRequirement, ScheduleTemplate, SchedulingProblem, SchedulingState, ScoreLevel,
-    SlotTemplate, SoftPenalty, Solution, SolveOptions, SolveResult, SolveStatus, TimeWindow,
-    compile,
+    AcademicPeriod, Activity, ActivityId, Assignment, ChangeRequest, CompiledProblem, Conflict,
+    ConflictSeverity, DayBounds, DayTemplate, EntityRef, Participant, ParticipantGroup,
+    ParticipantGroupId, ParticipantId, ParticipantRequirement, ProposedActivity, RepairOptions,
+    Resource, ResourceId, ResourceRequirement, ScheduleTemplate, SchedulingProblem,
+    SchedulingState, ScoreLevel, SlotTemplate, SoftPenalty, Solution, SolveOptions, SolveResult,
+    SolveStatus, TimeWindow, compile,
 };
 use std::time::Duration;
 
@@ -585,6 +585,52 @@ fn a_repair_closes_the_holes_of_the_baseline() {
     let after = repaired(&compact, &torn);
     println!("{gone} torn, {} moved", moved(&torn, &after));
     assert!(moved(&torn, &after) <= 3 * gone);
+}
+
+/// Time in minutes: hours of 45 with a break of 10 after each and a longer one at noon, all of them
+/// pauses, in days that begin at midnight.
+#[test]
+fn days_without_holes_are_planned_by_the_minute() {
+    const DAY: i64 = 1440;
+    let hours = [480, 535, 590, 645, 750, 805, 860];
+    let template = (0..5).fold(ScheduleTemplate::new(5 * DAY), |template, day| {
+        template.with_day(
+            hours
+                .iter()
+                .fold(DayTemplate::new(day * DAY), |day, &hour| {
+                    day.with_slot(SlotTemplate::new(format!("h{hour}"), hour, 45))
+                }),
+        )
+    });
+    let bounds = (0..5).fold(
+        DayBounds::new().with_maximum_idle(0).with_latest_start(535),
+        |bounds, day| {
+            hours.windows(2).fold(bounds, |bounds, pair| {
+                bounds.with_pause(TimeWindow::new(
+                    day * DAY + pair[0] + 45,
+                    day * DAY + pair[1],
+                ))
+            })
+        },
+    );
+    let horizon = TimeWindow::new(0, 5 * DAY);
+    let people = (1..=6)
+        .map(|id| Participant::new(ParticipantId(id), "client").with_day_bounds(bounds.clone()))
+        .chain((11..=18).map(|id| Participant::new(ParticipantId(id), "staff")))
+        .collect();
+    let activities = (0..6 * 28)
+        .map(|at| {
+            Activity::new(ActivityId(at + 1), format!("s{at}"), horizon, 45)
+                .with_participant(ParticipantId(at / 28 + 1))
+                .with_participant(ParticipantId(11 + (at / 28 + at) % 8))
+        })
+        .collect();
+    let problem = SchedulingProblem::new(vec![], people, activities)
+        .with_calendar(AcademicPeriod { window: horizon }, template);
+    let compiled = compile(&problem).unwrap();
+    let result = solve(&compiled);
+    let solution = result.solution.expect("solvable");
+    assert!(compiled.check(&solution).is_feasible);
 }
 
 #[test]
