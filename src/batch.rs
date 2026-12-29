@@ -5,7 +5,7 @@ use crate::bucket_rules::{
     JointPresenceObjective, JointTask, LoadLimitObjective, Proximity, RoomChangeObjective,
     RoomOptions, RoomTask, Track,
 };
-use crate::construct::Placer;
+use crate::construct::{Holder, Placer};
 use crate::day_bounds::{AdjacentBuckets, DayBound, DayBoundsRule, DayLimits, OutsidePresence};
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
@@ -159,6 +159,8 @@ pub(crate) struct InternalCompiled {
     constraint_entities: HashMap<ConstraintId, EntityRef>,
     /// The hard rules about holes in somebody's days, for whoever has to close them.
     pub(crate) hole_rules: HashMap<ConstraintId, HoleRule>,
+    /// What the parts with hard bounds attend; [`Holder::Part`] counts them.
+    pub(crate) parts: Vec<Vec<ActivityId>>,
     /// The constraints that keep a participant from being in two places at once. Only these follow
     /// [`SchedulingProblem::participant_conflict_policy`]: a booking desk may treat two
     /// appointments of the same person colliding as a warning. Every other rule about a person —
@@ -174,8 +176,9 @@ pub(crate) struct InternalCompiled {
 /// A hard rule that a hole in a participant's occupied time breaks.
 #[derive(Debug, Clone)]
 pub(crate) enum HoleRule {
-    /// One limit of a [`crate::DayBounds`].
-    Day(ParticipantId, Arc<DayLimits>),
+    /// One limit of a [`crate::DayBounds`], and in whose days it looks for holes: the participant's or
+    /// those of its parts.
+    Day(Vec<Holder>, Arc<DayLimits>),
     /// The activity needs the participant to be occupied, see [`Activity::with_presence_of`].
     Presence(ActivityId, ParticipantId),
 }
@@ -1259,29 +1262,60 @@ fn build_problem_internal(
             .unwrap_or(0),
     );
     let mut hole_rules: HashMap<ConstraintId, HoleRule> = HashMap::new();
+    let mut parts: Vec<Vec<ActivityId>> = Vec::new();
     for participant in &problem.participants {
         let entity = EntityRef::Participant(participant.id());
         for bounds in participant.day_bounds() {
-            let tasks = tasks_for(entity);
-            if tasks.is_empty() {
-                continue;
+            let (by_part, whole) = bounds.clone().split_by_part();
+            let limits = |bounds: &DayBounds| {
+                Arc::new(DayLimits::new(
+                    &concrete_days,
+                    horizon,
+                    bounds,
+                    participant.blocked_windows(),
+                ))
+            };
+            let mut rules: Vec<(DayBoundsRule, HoleRule)> = Vec::new();
+            if let Some(bounds) = by_part {
+                let ids: BTreeSet<ActivityId> = bounds.parts().iter().flatten().copied().collect();
+                let ids: Vec<ActivityId> = ids.into_iter().collect();
+                let tasks_of =
+                    |ids: &[ActivityId]| pattern_tasks_for(&expanded_activities, &variables, ids);
+                let limits = limits(&bounds);
+                let rule = DayBoundsRule::of_parts(
+                    limits.clone(),
+                    tasks_of(&ids),
+                    bounds.parts().iter().map(|ids| tasks_of(ids)).collect(),
+                );
+                let mut holders = Vec::new();
+                if bounds.penalty().is_none() {
+                    for ids in bounds.parts() {
+                        holders.push(Holder::Part(parts.len()));
+                        parts.push(ids.clone());
+                    }
+                }
+                rules.push((rule, HoleRule::Day(holders, limits)));
             }
-            let limits = Arc::new(DayLimits::new(
-                &concrete_days,
-                horizon,
-                bounds,
-                participant.blocked_windows(),
-            ));
-            let idle = bounds.maximum_idle().map(|_| DayBound::MaximumIdle);
-            let late = bounds.latest_start().map(|_| DayBound::LatestStart);
-            let short = bounds.minimum_load().map(|_| DayBound::MinimumLoad);
-            for bound in idle.into_iter().chain(late).chain(short) {
-                let constraint = Arc::new(DayBoundsRule::new(bound, limits.clone(), tasks.clone()));
+            let tasks = tasks_for(entity);
+            if !tasks.is_empty() {
+                let limits = limits(&whole);
+                let idle = whole.maximum_idle().map(|_| DayBound::MaximumIdle);
+                let late = whole.latest_start().map(|_| DayBound::LatestStart);
+                let short = whole.minimum_load().map(|_| DayBound::MinimumLoad);
+                rules.extend(idle.into_iter().chain(late).chain(short).map(|bound| {
+                    (
+                        DayBoundsRule::new(bound, limits.clone(), tasks.clone()),
+                        HoleRule::Day(vec![Holder::Participant(participant.id())], limits.clone()),
+                    )
+                }));
+            }
+            for (rule, holes) in rules {
+                let constraint = Arc::new(rule);
                 match bounds.penalty() {
                     None => {
                         let id = builder.add_constraint(constraint);
                         constraint_entities.insert(id, entity);
-                        hole_rules.insert(id, HoleRule::Day(participant.id(), limits.clone()));
+                        hole_rules.insert(id, holes);
                     }
                     Some(penalty) => add_penalty(&mut builder, penalty, constraint),
                 }
@@ -1632,6 +1666,7 @@ fn build_problem_internal(
         selected_capacity_constraints,
         constraint_entities,
         hole_rules,
+        parts,
         participant_collisions,
         participant_conflict_severity: problem.participant_conflict_policy.severity(),
         resource_capacities,

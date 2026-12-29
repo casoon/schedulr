@@ -22,6 +22,9 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 - **Day rules:** `DayBounds::with_minimum_load` asks for a number of occupied units on every open day,
   also on one that would otherwise stay free. Details:
   [days without holes](https://casoon.github.io/schedulr/docs/guides/day-rules/#days-without-holes).
+- **Day rules:** `DayBounds::with_part` measures the idle time of a participant that splits up for
+  each part on its own. Details:
+  [participants that split up](https://casoon.github.io/schedulr/docs/guides/day-rules/#participants-that-split-up).
 - **Model:** `Activity::with_presence_of` keeps an activity inside time in which a participant is
   occupied by others. Details:
   [activities](https://casoon.github.io/schedulr/docs/guides/modeling/#activities).

@@ -206,6 +206,7 @@ pub struct DayBounds {
     latest_start: Option<i64>,
     min_load: Option<u64>,
     pauses: Vec<TimeWindow>,
+    parts: Vec<Vec<ActivityId>>,
     penalty: Option<SoftPenalty>,
 }
 
@@ -248,6 +249,19 @@ impl DayBounds {
         self
     }
 
+    /// Adds a part of a participant that stands for several and splits up at times, given by the
+    /// activities this part attends. With parts, [`Self::with_maximum_idle`] looks at each of them:
+    /// a unit is free if at least one part is free in it between its own first and last activity of
+    /// the day, and it counts once however many parts that are. The other bounds stay with the
+    /// participant as a whole.
+    ///
+    /// An activity can belong to several parts, and the participant need not take part in it.
+    /// Activities the problem does not have are ignored.
+    pub fn with_part(mut self, activities: impl IntoIterator<Item = ActivityId>) -> Self {
+        self.parts.push(activities.into_iter().collect());
+        self
+    }
+
     /// Turns the bounds into a preference: every unit they are missed by costs `penalty.weight`.
     pub fn soft(mut self, penalty: SoftPenalty) -> Self {
         self.penalty = Some(penalty);
@@ -270,9 +284,29 @@ impl DayBounds {
         &self.pauses
     }
 
+    /// What each part attends, see [`Self::with_part`].
+    pub fn parts(&self) -> &[Vec<ActivityId>] {
+        &self.parts
+    }
+
     /// `None`: hard bounds.
     pub const fn penalty(&self) -> Option<&SoftPenalty> {
         self.penalty.as_ref()
+    }
+
+    /// The bound on the idle time of the parts, if there are any, and what is left for the
+    /// participant as a whole.
+    pub(crate) fn split_by_part(mut self) -> (Option<Self>, Self) {
+        if self.parts.is_empty() || self.max_idle.is_none() {
+            return (None, self);
+        }
+        let by_part = Self {
+            latest_start: None,
+            min_load: None,
+            ..self.clone()
+        };
+        self.max_idle = None;
+        (Some(by_part), self)
     }
 }
 

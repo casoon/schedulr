@@ -114,6 +114,7 @@ not to the problem:
 | `with_latest_start(offset)` | The first activity of a day starts at this offset from the start of the bucket window or earlier |
 | `with_minimum_load(limit)` | At least `limit` occupied units on every day, also on one without any activity |
 | `with_pause(window)` | Being free in this window (absolute time) is no idle time; may be called repeatedly |
+| `with_part(activities)` | Measures the idle time of a part of the participant on its own, see [below](#participants-that-split-up); may be called repeatedly |
 | `soft(penalty)` | A preference: every unit the bounds are missed by costs the weight |
 
 ```rust
@@ -147,6 +148,29 @@ The solver takes hard bounds into account while it places activities: it puts th
 participant already has, on short days first, and moves the last one of a day into a hole. For free time as a goal in both
 directions, or over several days together, there is the preference `IdleBounds`, described with the
 other [goals](../goals/#free-time).
+
+### Participants that split up
+
+A participant can stand for several, a team for example. If half of the team has a session of its own, the
+team is busy, but the other half waits. `with_part` names what one part attends, and
+`with_maximum_idle` then looks at every part: a unit is idle if at least one part is free in it between
+its own first and last activity of the day. It counts once, however many parts wait.
+
+```rust
+use schedulr::{ActivityId, DayBounds, Participant, ParticipantId};
+
+// Activities 1 and 4 are for everybody, 2 is for one half of the team and 3 for the other.
+let team = Participant::new(ParticipantId(7), "Team").with_day_bounds(
+    DayBounds::new()
+        .with_maximum_idle(0)
+        .with_part([1, 2, 4].map(ActivityId))
+        .with_part([1, 3, 4].map(ActivityId)),
+);
+```
+
+Conflicts still name the participant. `with_latest_start` and `with_minimum_load` stay with the
+participant as a whole. A part may attend activities the participant does not take part in, and ids the
+problem does not have are ignored.
 
 ## Groups of activities per bucket
 

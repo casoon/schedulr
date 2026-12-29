@@ -478,6 +478,103 @@ fn occupancy_comes_from_groups_and_choices_as_well() {
     );
 }
 
+/// A team that splits up: Ana stands for both halves, session 2 is for the first half only and
+/// session 3 for the second. Both are hers, so neither leaves a hole in her own days.
+fn halves(bounds: DayBounds) -> DayBounds {
+    bounds.with_part(ids(&[1, 2, 4])).with_part(ids(&[1, 3, 4]))
+}
+
+#[test]
+fn a_part_waits_while_the_other_one_is_busy() {
+    let split = problem(
+        vec![ana(halves(DayBounds::new().with_maximum_idle(0)))],
+        sessions(4, 1),
+    );
+    let compiled = compile(&split).unwrap();
+    let names = |starts: &[i64]| -> Vec<(String, Option<EntityRef>)> {
+        compiled
+            .check(&plan(&split, starts))
+            .hard_violations
+            .into_iter()
+            .map(|conflict| (conflict.constraint_name, conflict.entity))
+            .collect()
+    };
+    let idle = [(
+        "MaximumDailyIdle".to_string(),
+        Some(EntityRef::Participant(ANA)),
+    )];
+    // Both halves wait for each other between the sessions for everybody.
+    assert_eq!(names(&[0, 1, 2, 3]), idle);
+    // The second half comes back only for its own session.
+    assert_eq!(names(&[0, 2, 3, 1]), idle);
+    assert!(names(&[1, 0, 3, 2]).is_empty());
+    let whole = problem(
+        vec![ana(DayBounds::new().with_maximum_idle(0))],
+        sessions(4, 1),
+    );
+    assert!(
+        compile(&whole)
+            .unwrap()
+            .check(&plan(&whole, &[0, 1, 2, 3]))
+            .is_feasible
+    );
+}
+
+#[test]
+fn a_unit_in_which_several_parts_wait_costs_once() {
+    let penalty = SoftPenalty::new("waiting", ScoreLevel::Weak, 3);
+    let bounds = halves(DayBounds::new().with_maximum_idle(0)).soft(penalty);
+    let problem = problem(vec![ana(bounds)], sessions(4, 1));
+    let compiled = compile(&problem).unwrap();
+    let cost = |starts: &[i64]| compiled.check(&plan(&problem, starts)).score.weak;
+    assert_eq!(cost(&[1, 0, 3, 2]), 0);
+    // One half waits in unit 1 and the other in unit 2.
+    assert_eq!(cost(&[0, 1, 2, 3]), -6);
+    // Nobody is busy in units 1 and 2, and only the second half in unit 4.
+    assert_eq!(cost(&[0, 3, 4, 5]), -12);
+}
+
+/// The other bounds stay with the participant, and a part may attend what the participant does not.
+#[test]
+fn parts_are_about_idle_time_only() {
+    let bounds = DayBounds::new()
+        .with_maximum_idle(0)
+        .with_latest_start(0)
+        .with_part(ids(&[1, 2, 77]));
+    let mut activities = sessions(1, 1);
+    activities.push(session(2, 0, 6));
+    let problem = problem(vec![ana(bounds)], activities);
+    let compiled = compile(&problem).unwrap();
+    let names = |starts: &[i64]| -> Vec<String> {
+        compiled
+            .check(&plan(&problem, starts))
+            .hard_violations
+            .into_iter()
+            .map(|conflict| conflict.constraint_name)
+            .collect()
+    };
+    assert!(names(&[0, 1]).is_empty());
+    assert_eq!(names(&[0, 2]), ["MaximumDailyIdle"]);
+    assert_eq!(names(&[1, 0]), ["LatestDailyStart"]);
+}
+
+#[test]
+fn a_solved_plan_leaves_no_part_waiting() {
+    // On each of three days four sessions for everybody and one for either half.
+    let everybody = (1..=12).map(|id| session(id, 0, 18).with_participant(ANA));
+    let either = (13..=18).map(|id| session(id, 0, 18).with_participant(ANA));
+    let part = |odd: u64| (1..=12).chain((13..=18).filter(move |id| id % 2 == odd));
+    let bounds = DayBounds::new()
+        .with_maximum_idle(0)
+        .with_part(part(1).map(ActivityId))
+        .with_part(part(0).map(ActivityId));
+    let problem = problem(vec![ana(bounds)], everybody.chain(either).collect());
+    let compiled = compile(&problem).unwrap();
+    let result = solve(&compiled);
+    let solution = result.solution.expect("solvable");
+    assert!(compiled.check(&solution).is_feasible);
+}
+
 /// What has no place yet can still fill the hole, and a plan that leaves it out is told only that.
 #[test]
 fn an_incomplete_plan_is_no_broken_one_yet() {
@@ -734,7 +831,9 @@ fn what_was_asked_for_can_be_read_back() {
         .with_latest_start(2)
         .with_minimum_load(3)
         .with_pause(TimeWindow::new(3, 4))
+        .with_part(ids(&[1, 2]))
         .soft(penalty.clone());
+    assert_eq!(bounds.parts(), [ids(&[1, 2])]);
     assert_eq!(bounds.minimum_load(), Some(3));
     assert_eq!(bounds.maximum_idle(), Some(1));
     assert_eq!(bounds.latest_start(), Some(2));

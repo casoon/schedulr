@@ -128,6 +128,34 @@ impl DayLimits {
         }
     }
 
+    /// The active days of all `parts` together. A unit is idle if one of them is idle in it.
+    fn uses_of_parts(&self, parts: &[Vec<Stretch>]) -> Vec<DayUse> {
+        let mut uses: BTreeMap<usize, (DayUse, Vec<Stretch>)> = BTreeMap::new();
+        for stretches in parts {
+            for used in self.uses(stretches) {
+                let day = &self.days[used.day];
+                let (all, holes) = uses.entry(used.day).or_insert((used, Vec::new()));
+                all.first = all.first.min(used.first);
+                all.last = all.last.max(used.last);
+                let mut cursor = used.first;
+                for &(from, to) in stretches {
+                    if from < day.end && day.start < to {
+                        holes.push((cursor, from));
+                        cursor = cursor.max(to);
+                    }
+                }
+            }
+        }
+        uses.into_values()
+            .map(|(mut all, mut holes)| {
+                merge(&mut holes);
+                let day = &self.days[all.day];
+                all.idle = holes.iter().map(|&(from, to)| day.open(from, to)).sum();
+                all
+            })
+            .collect()
+    }
+
     /// The active days of `stretches`, which are sorted by start.
     fn uses(&self, stretches: &[Stretch]) -> Vec<DayUse> {
         let mut uses: Vec<DayUse> = Vec::with_capacity(self.days.len());
@@ -326,6 +354,8 @@ pub(crate) struct DayBoundsRule {
     bound: DayBound,
     limits: Arc<DayLimits>,
     tasks: Vec<BucketedTask>,
+    /// The tasks of every part, if idle time is measured by part.
+    parts: Vec<Vec<BucketedTask>>,
     /// Of the shortest day; how many days one task can begin follows from it.
     shortest: i64,
     scope: Vec<VariableId>,
@@ -345,14 +375,39 @@ impl DayBoundsRule {
             bound,
             limits,
             tasks,
+            parts: Vec::new(),
             shortest,
             scope,
         }
     }
 
+    /// The limit of the idle time in the days of `parts`; `tasks` are those of all of them.
+    pub(crate) fn of_parts(
+        limits: Arc<DayLimits>,
+        tasks: Vec<BucketedTask>,
+        parts: Vec<Vec<BucketedTask>>,
+    ) -> Self {
+        Self {
+            parts,
+            ..Self::new(DayBound::MaximumIdle, limits, tasks)
+        }
+    }
+
+    fn uses(&self, assignment: &HashMap<VariableId, i64>, all: &Occupied) -> Vec<DayUse> {
+        if self.parts.is_empty() {
+            return self.limits.uses(&all.stretches);
+        }
+        let parts: Vec<Vec<Stretch>> = self
+            .parts
+            .iter()
+            .map(|tasks| occupied(tasks, assignment).stretches)
+            .collect();
+        self.limits.uses_of_parts(&parts)
+    }
+
     fn count(&self, assignment: &HashMap<VariableId, i64>) -> i64 {
         let occupied = occupied(&self.tasks, assignment);
-        let uses = self.limits.uses(&occupied.stretches);
+        let uses = self.uses(assignment, &occupied);
         match self.bound {
             DayBound::MaximumIdle => {
                 let missing: i64 = uses.iter().map(|used| self.limits.excess_idle(used)).sum();
@@ -415,9 +470,7 @@ impl Constraint for DayBoundsRule {
                 .map(|(_, units)| units)
                 .sum()
         };
-        let uses = self
-            .limits
-            .uses(&occupied(&self.tasks, assignment).stretches);
+        let uses = self.uses(assignment, &occupied(&self.tasks, assignment));
         if self.bound == DayBound::MinimumLoad {
             return self
                 .limits
@@ -450,9 +503,7 @@ impl Constraint for DayBoundsRule {
         if self.is_satisfied(assignment) {
             return None;
         }
-        let uses = self
-            .limits
-            .uses(&occupied(&self.tasks, assignment).stretches);
+        let uses = self.uses(assignment, &occupied(&self.tasks, assignment));
         let broken: Vec<(&Day, String)> = match self.bound {
             DayBound::MaximumIdle => uses
                 .iter()
@@ -996,6 +1047,33 @@ mod tests {
                     .map(|(first, last, busy)| {
                         let free = (first..last)
                             .filter(|&unit| !busy[unit as usize] && !closed(unit))
+                            .count() as i64;
+                        (free - limit).max(0) as u32
+                    })
+                    .sum()
+            });
+            seen = (seen.0 + result.0, seen.1 + result.1);
+            // Every task belongs to one part, to the other or to both.
+            let parts = [1, 2].map(|part| -> Vec<BucketedTask> {
+                let attended = tasks.iter().enumerate();
+                attended
+                    .filter(|(index, _)| (index % 3 + 1) & part != 0)
+                    .map(|(_, task)| *task)
+                    .collect()
+            });
+            let split = DayBoundsRule::of_parts(limits.clone(), tasks.clone(), parts.to_vec());
+            let result = agrees(&split, &mut rng, |assignment| {
+                let busy = parts.each_ref().map(|part| busy(part, assignment));
+                DAYS.iter()
+                    .map(|&(start, end)| {
+                        let waits = |unit: i64| {
+                            busy.iter().any(|busy| {
+                                let busy = |unit: i64| busy[unit as usize];
+                                !busy(unit) && (start..unit).any(busy) && (unit + 1..end).any(busy)
+                            })
+                        };
+                        let free = (start..end)
+                            .filter(|&unit| waits(unit) && !closed(unit))
                             .count() as i64;
                         (free - limit).max(0) as u32
                     })
