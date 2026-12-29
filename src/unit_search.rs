@@ -16,8 +16,10 @@
 //! - Burke, E. K., & Bykov, Y. (2017). *The late acceptance hill-climbing heuristic*. European
 //!   Journal of Operational Research, 258(1), 70-78.
 
+use crate::batch::HoleRule;
 use crate::construct::{Attempt, Lcg, Placements, Placer, bucket_of};
 use crate::model::ActivityId;
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 use unifier::propagation::ConstraintId;
@@ -216,7 +218,7 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
                     break;
                 }
             }
-            let left: usize = self.pending.iter().map(|&unit| self.size(unit)).sum();
+            let left = self.waiting();
             if left > 0 && best.as_ref().is_none_or(|(held, _, _)| left < *held) {
                 best = Some((left, self.placements(), self.pending.clone()));
             }
@@ -232,6 +234,39 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
             self.pending = pending;
         }
         false
+    }
+
+    /// [`Self::complete`], started over until it succeeds if a rule about holes in a day is among
+    /// what has to hold: how the days are cut decides early whether the rest still fits, and no
+    /// single step changes that. Ends with the attempt that left the least over.
+    pub(crate) fn persist(&mut self, stop: &Stop<'_>) -> bool {
+        if self.complete(stop) {
+            return true;
+        }
+        if !self.placer.minds_holes() {
+            return false;
+        }
+        let mut best = (self.waiting(), self.placements(), self.pending.clone());
+        while !stop.reached() {
+            let (kept, open) = self.start.clone();
+            self.restore(kept);
+            self.pending = open.into();
+            self.evicted.fill(0);
+            if self.complete(stop) {
+                return true;
+            }
+            if self.waiting() < best.0 {
+                best = (self.waiting(), self.placements(), self.pending.clone());
+            }
+        }
+        self.restore(best.1);
+        self.pending = best.2;
+        false
+    }
+
+    /// How many activities have no place.
+    fn waiting(&self) -> usize {
+        self.pending.iter().map(|&unit| self.size(unit)).sum()
     }
 
     /// Moves units until `stop`, keeping what makes the schedule better, and offers every
@@ -404,7 +439,8 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
                 // A free place that breaks a rule asks somebody to leave as well.
                 match self.rule_cost(index, &placements) {
                     RuleCost::Nothing => {
-                        free.push(placements);
+                        let torn = self.placer.holes_torn_by(&placements, &self.state);
+                        free.push((Reverse(torn), placements));
                         if home == Some(anchor) || free.len() == FREE_OPTIONS {
                             break;
                         }
@@ -422,9 +458,9 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
                 taken.push((cost, placements, blockers));
             }
         }
-        if let Some(placements) = free
+        if let Some((_, placements)) = free
             .into_iter()
-            .max_by_key(|placements| self.score_with(placements))
+            .max_by_key(|(torn, placements)| (*torn, self.score_with(placements)))
         {
             return self.put(index, placements, &BTreeSet::new());
         }
@@ -496,10 +532,13 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
         buckets: &BTreeSet<usize>,
     ) -> Option<Vec<usize>> {
         let internal = self.placer.internal;
-        let broken = rules
+        let (id, broken) = rules
             .iter()
-            .filter_map(|&id| internal.graph.get_constraint(id))
-            .find(|rule| !rule.is_satisfied(&self.placed))?;
+            .filter_map(|&id| Some((id, internal.graph.get_constraint(id)?)))
+            .find(|(_, rule)| !rule.is_satisfied(&self.placed))?;
+        if let Some(rule) = internal.hole_rules.get(&id) {
+            return Some(self.hole_closers(index, rule));
+        }
         let involved = broken.explain(&self.placed).map_or_else(
             || broken.scope().to_vec(),
             |explanation| explanation.involved,
@@ -520,6 +559,23 @@ impl<'p, 'a> UnitSearch<'p, 'a> {
         } else {
             near
         })
+    }
+
+    /// Who could leave to repair a rule about holes: the activity that needs somebody to be there, if
+    /// it is not the one just placed, and otherwise whoever could fill the hole.
+    fn hole_closers(&self, index: usize, rule: &HoleRule) -> Vec<usize> {
+        let may_go = |other: usize| other != index && self.may_leave(other);
+        if let HoleRule::Presence(activity, _) = rule {
+            let covered = self.placer.unit_of[activity];
+            if may_go(covered) {
+                return vec![covered];
+            }
+        }
+        self.placer
+            .hole_fillers(rule, &self.state)
+            .into_iter()
+            .filter(|&other| may_go(other))
+            .collect()
     }
 
     /// Separates kept units that break a rule together: the smaller one leaves.

@@ -67,6 +67,18 @@ people *cannot* be in two places at once passes
 `SchedulingProblem::with_participant_conflict_policy(ParticipantConflictPolicy::Blocking)` — see
 [Conflicts and errors](../../reference/conflicts/).
 
+## Days without holes and presence
+
+Rules that belong to a participant or an activity hold here as well, and block:
+
+- [`DayBounds`](../day-rules/#days-without-holes) of the participants. The state has no calendar, so
+  its whole horizon is one day: mark the nights as pauses. Every booking is judged as it comes, so with
+  a hard limit the second booking of a day has to be near the first one already. The latest start has
+  no meaning here, because there is no day to measure it from.
+- `ProposedActivity::with_presence_of(id)` keeps a booking inside time in which that participant is
+  occupied. Moving the participant's own booking away from under it is refused as well; cancelling is
+  not checked.
+
 ## Move, change and cancel
 
 - **Move:** build a proposal for the new window and call `excluding(id)`. The activity's own

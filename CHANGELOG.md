@@ -9,6 +9,20 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+### Added
+
+- **Booking desk:** `ProposedActivity::with_presence_of` keeps a booking inside the occupied time of
+  a participant; `SchedulingState` holds the `DayBounds` of its participants.
+- **Day rules:** `DayBounds` limit the free time inside a participant's day and how late a day may
+  begin, hard or as a preference; the solver builds days without holes. Details:
+  [days without holes](https://casoon.github.io/schedulr/docs/guides/day-rules/#days-without-holes).
+- **Day rules:** `with_no_adjacent_days` keeps at least one day between the activities of a set.
+  Details:
+  [groups of activities](https://casoon.github.io/schedulr/docs/guides/day-rules/#groups-of-activities-per-bucket).
+- **Model:** `Activity::with_presence_of` keeps an activity inside time in which a participant is
+  occupied by others. Details:
+  [activities](https://casoon.github.io/schedulr/docs/guides/modeling/#activities).
+
 ## [0.15.1] - 2026-12-29
 
 ### Changed
