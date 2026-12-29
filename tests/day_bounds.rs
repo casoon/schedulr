@@ -171,6 +171,78 @@ fn a_late_day_is_reported_with_its_sessions() {
     );
 }
 
+/// A day that loses its last session is as short as one that has too few.
+#[test]
+fn a_short_day_is_reported_with_its_sessions_even_if_it_has_none() {
+    let bounds = DayBounds::new().with_minimum_load(2);
+    let problem = problem(vec![ana(bounds)], sessions(7, 3));
+    reported_everywhere(
+        &problem,
+        (&[0, 3, 6, 8, 12, 14, 9], &[0, 10, 6, 8, 12, 14, 9]),
+        2,
+        "MinimumDailyLoad",
+        Some(EntityRef::Participant(ANA)),
+        &[1],
+    );
+    let conflicts = compile(&problem)
+        .unwrap()
+        .check(&plan(&problem, &[10, 11, 6, 8, 12, 14, 9]))
+        .hard_violations;
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert!(conflicts[0].involved.is_empty());
+    assert_eq!(
+        conflicts[0].message,
+        "Ana: 0 units occupied in [0, 6), at least 2 required"
+    );
+}
+
+/// What is closed cannot be asked for: a whole day asks for nothing, a part for what is left.
+#[test]
+fn a_minimum_load_asks_for_no_more_than_the_open_time() {
+    let bounds = DayBounds::new()
+        .with_minimum_load(3)
+        .with_pause(TimeWindow::new(6, 7));
+    let person = ana(bounds)
+        .with_blocked_window(TimeWindow::new(8, 11))
+        .with_blocked_window(TimeWindow::new(12, 18));
+    let problem = problem(vec![person], sessions(5, 3));
+    let compiled = compile(&problem).unwrap();
+    let fine = plan(&problem, &[0, 1, 2, 7, 11]);
+    assert!(compiled.check(&fine).is_feasible);
+    let check = compiled.check(&plan(&problem, &[0, 1, 2, 3, 11]));
+    assert_eq!(
+        check.hard_violations[0].message,
+        "Ana: 1 unit occupied in [6, 12), at least 2 required"
+    );
+}
+
+#[test]
+fn a_solved_plan_leaves_no_day_too_short() {
+    let per_day = |bounds: DayBounds| -> Vec<usize> {
+        // The first two days would hold everything, and every session prefers them.
+        let problem = (1..=10).fold(problem(vec![ana(bounds)], sessions(10, 3)), |all, id| {
+            all.with_score_rule(schedulr::ScoreRule::prefer_window(
+                "early",
+                ScoreLevel::Medium,
+                ActivityId(id),
+                TimeWindow::new(0, 12),
+                1,
+            ))
+        });
+        let result = solve(&compile(&problem).unwrap());
+        let starts = starts(&result.solution.expect("solvable"));
+        (0..3)
+            .map(|day| starts.iter().filter(|&&start| start / 6 == day).count())
+            .collect()
+    };
+    let bounds = DayBounds::new().with_minimum_load(3);
+    let days = per_day(bounds.clone());
+    assert!(days.iter().all(|&count| count >= 3), "{days:?}");
+    // As a weak preference it gives way to the wish.
+    let soft = bounds.soft(SoftPenalty::new("short", ScoreLevel::Weak, 1));
+    assert_eq!(per_day(soft)[2], 0);
+}
+
 #[test]
 fn neighbouring_days_are_reported_with_the_two_sessions() {
     let activities = (1..=4).map(|id| session(id, 0, 36)).collect();
@@ -447,6 +519,11 @@ fn bounds_nobody_can_hold_never_end_in_a_plan() {
         problem(vec![compact()], absent),
         problem(vec![compact()], vec![checkup(0)]),
         problem(vec![compact()], fixed(&[0, 6])).with_no_adjacent_days(&ids(&[1, 2]), None),
+        // Three days that ask for two each, and five sessions.
+        problem(
+            vec![ana(DayBounds::new().with_minimum_load(2))],
+            sessions(5, 3),
+        ),
     ];
     for (index, problem) in cases.iter().enumerate() {
         let compiled = compile(problem).unwrap();
@@ -655,8 +732,10 @@ fn what_was_asked_for_can_be_read_back() {
     let bounds = DayBounds::new()
         .with_maximum_idle(1)
         .with_latest_start(2)
+        .with_minimum_load(3)
         .with_pause(TimeWindow::new(3, 4))
         .soft(penalty.clone());
+    assert_eq!(bounds.minimum_load(), Some(3));
     assert_eq!(bounds.maximum_idle(), Some(1));
     assert_eq!(bounds.latest_start(), Some(2));
     assert_eq!(bounds.pauses(), [TimeWindow::new(3, 4)]);
@@ -677,6 +756,8 @@ fn what_was_asked_for_can_be_read_back() {
 fn a_booking_desk_holds_the_bounds_as_well() {
     let night = DayBounds::new()
         .with_maximum_idle(1)
+        // Bookings come one by one, so nobody asks for a full day yet.
+        .with_minimum_load(12)
         .with_pause(TimeWindow::new(18, 32));
     let mut desk = SchedulingState::new([], [ana(night), Participant::new(BEN, "Ben")], []);
     let booking = |start: i64, end: i64| {

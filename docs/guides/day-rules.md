@@ -82,7 +82,7 @@ it; offsets count from the start of each bucket window.
 
 | `DayRuleKind` | Meaning |
 | --- | --- |
-| `MinimumLoad { limit }` | At least `limit` occupied units in every active bucket — "no day for a single lesson" |
+| `MinimumLoad { limit }` | At least `limit` occupied units in every active bucket — "no day for a single lesson"; to rule out free days as well, see `with_minimum_load` [below](#days-without-holes) |
 | `MaximumSpan { limit }` | At most `limit` units from the first start to the last end, free time included |
 | `MinimumGapBetween { limit }` | At least `limit` free units between two consecutive active buckets — "no late evening followed by an early morning" |
 | `FreeRunWithin { start_offset, end_offset, min_run }` | A free run of at least `min_run` inside `[start_offset, end_offset)` of every active bucket — a lunch break somewhere in the lunch window |
@@ -105,13 +105,14 @@ In the soft form every unit a day rule misses by costs the weight.
 
 ## Days without holes
 
-`DayBounds` limit where the free time of a participant's day may lie. They belong to the participant,
+`DayBounds` limit where the free time of a participant's day may lie and how much of it there may be. They belong to the participant,
 not to the problem:
 
 | Builder | Meaning |
 | --- | --- |
 | `with_maximum_idle(limit)` | At most `limit` free units a day between the start of the first and the end of the last activity |
 | `with_latest_start(offset)` | The first activity of a day starts at this offset from the start of the bucket window or earlier |
+| `with_minimum_load(limit)` | At least `limit` occupied units on every day, also on one without any activity |
 | `with_pause(window)` | Being free in this window (absolute time) is no idle time; may be called repeatedly |
 | `soft(penalty)` | A preference: every unit the bounds are missed by costs the weight |
 
@@ -128,7 +129,13 @@ let ana = Participant::new(ParticipantId(1), "Ana").with_day_bounds(
 );
 ```
 
-A participant is free of these bounds on a day without any activity. An activity may take place in a
+On a day without any activity only `with_minimum_load` asks for something. That is the difference to
+`DayRuleKind::MinimumLoad`: the day rule allows free days, `with_minimum_load` does not. A day with less
+open time than `limit` has to be occupied as long as it is open, and a day that is closed as a whole —
+pause or blocked from the first to the last unit — may stay free. The days are those within the
+windows of the problem's activities, each day of every cycle on its own.
+
+An activity may take place in a
 pause; only staying free there costs nothing. The participant's own blocked windows count as pauses
 as well. If everything up to and including the offset of `with_latest_start` is pause or blocked, the
 first unit after that is the latest start instead.
@@ -137,7 +144,7 @@ first unit after that is the latest start instead.
 free hours next to a preference for none.
 
 The solver takes hard bounds into account while it places activities: it puts them next to what the
-participant already has and moves the last one of a day into a hole. For free time as a goal in both
+participant already has, on short days first, and moves the last one of a day into a hole. For free time as a goal in both
 directions, or over several days together, there is the preference `IdleBounds`, described with the
 other [goals](../goals/#free-time).
 

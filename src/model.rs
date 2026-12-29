@@ -197,12 +197,14 @@ pub struct Participant {
 /// [`Participant::with_day_bounds`].
 ///
 /// A day is one concrete bucket window (see [`bucket_windows`]), so the same day of two cycles is
-/// two days, and it is active if the participant occupies anything in it. Hard unless
+/// two days, and it is active if the participant occupies anything in it. Only
+/// [`Self::with_minimum_load`] speaks about days without any activity as well. Hard unless
 /// [`Self::soft`] turns the bounds into a preference.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DayBounds {
     max_idle: Option<u64>,
     latest_start: Option<i64>,
+    min_load: Option<u64>,
     pauses: Vec<TimeWindow>,
     penalty: Option<SoftPenalty>,
 }
@@ -229,6 +231,16 @@ impl DayBounds {
         self
     }
 
+    /// At least `limit` occupied units on every day, also on one that would otherwise stay free —
+    /// where [`DayRuleKind::MinimumLoad`] excuses a day without any activity. A day with less open
+    /// time than `limit` has to be occupied as long as it is open; time inside a pause
+    /// ([`Self::with_pause`]) or one of the participant's blocked windows is not open, so a day
+    /// closed as a whole asks for nothing. Days are those the activities of the problem may use.
+    pub fn with_minimum_load(mut self, limit: u64) -> Self {
+        self.min_load = Some(limit);
+        self
+    }
+
     /// Adds a window, in absolute time, in which being free is no idle time. An activity may still
     /// take place in it.
     pub fn with_pause(mut self, window: TimeWindow) -> Self {
@@ -248,6 +260,10 @@ impl DayBounds {
 
     pub const fn latest_start(&self) -> Option<i64> {
         self.latest_start
+    }
+
+    pub const fn minimum_load(&self) -> Option<u64> {
+        self.min_load
     }
 
     pub fn pauses(&self) -> &[TimeWindow] {
@@ -387,6 +403,15 @@ impl Participant {
 
     pub fn day_bounds(&self) -> &[DayBounds] {
         &self.day_bounds
+    }
+
+    /// The participant without the rule that asks for occupied time: whoever takes bookings one by
+    /// one starts with empty days.
+    pub(crate) fn without_minimum_load(mut self) -> Self {
+        for bounds in &mut self.day_bounds {
+            bounds.min_load = None;
+        }
+        self
     }
 
     pub fn attributes(&self) -> &BTreeMap<String, String> {

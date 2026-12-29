@@ -1,5 +1,5 @@
-//! Rules about where the free time of a holder may lie: how much of it inside a day and how late a day
-//! may begin ([`DayBoundsRule`]), no two of a set of tasks in consecutive bucket windows
+//! Rules about where the free time of a holder may lie: how much of it inside a day, how late a day
+//! may begin and how much of every day has to be occupied ([`DayBoundsRule`]), no two of a set of tasks in consecutive bucket windows
 //! ([`AdjacentBuckets`]), and a task only while somebody is occupied ([`OutsidePresence`]).
 //!
 //! A hole in a day is nothing final: whatever has no place yet may still fill it. A partial
@@ -32,6 +32,8 @@ struct Day {
     closed: Vec<Stretch>,
     /// The last start allowed for the first activity.
     deadline: Option<i64>,
+    /// How many units have to be occupied, on a day without any activity as well.
+    wanted: i64,
 }
 
 impl Day {
@@ -63,6 +65,8 @@ struct DayUse {
     last: i64,
     idle: i64,
     late: i64,
+    /// Units occupied.
+    busy: i64,
 }
 
 /// The days of one [`DayBounds`] and what it asks of them.
@@ -73,7 +77,14 @@ pub(crate) struct DayLimits {
 }
 
 impl DayLimits {
-    pub(crate) fn new(ranges: &[BucketRange], bounds: &DayBounds, blocked: &[TimeWindow]) -> Self {
+    /// `horizon` is the time in which anything can take place at all.
+    pub(crate) fn new(
+        ranges: &[BucketRange],
+        horizon: Stretch,
+        bounds: &DayBounds,
+        blocked: &[TimeWindow],
+    ) -> Self {
+        let min_load = bounds.minimum_load().map_or(0, duration_as_i64);
         let mut windows: Vec<Stretch> = bounds
             .pauses()
             .iter()
@@ -98,12 +109,16 @@ impl DayLimits {
                     .latest_start()
                     .filter(|_| first_open < range.end)
                     .map(|offset| range.start.saturating_add(offset).max(first_open));
-                Day {
+                let mut day = Day {
                     start: range.start,
                     end: range.end,
                     closed,
                     deadline,
-                }
+                    wanted: 0,
+                };
+                day.wanted =
+                    min_load.min(day.open(day.start.max(horizon.0), day.end.min(horizon.1)));
+                day
             })
             .collect();
         days.sort_unstable_by_key(|day| day.start);
@@ -127,6 +142,7 @@ impl DayLimits {
                     Some(at) => {
                         let used = &mut uses[at];
                         used.idle += day.open(used.last, from);
+                        used.busy += (to - from.max(used.last)).max(0);
                         used.last = used.last.max(to);
                     }
                     None => uses.push(DayUse {
@@ -135,6 +151,7 @@ impl DayLimits {
                         last: to,
                         idle: 0,
                         late: day.late(from),
+                        busy: to - from,
                     }),
                 }
             }
@@ -146,11 +163,34 @@ impl DayLimits {
         self.max_idle.map_or(0, |limit| (used.idle - limit).max(0))
     }
 
-    /// How many units have to be added to `stretches` before both limits hold — a lower bound. The
-    /// stretches need not be sorted.
+    /// The days with less occupied than they have to be, with how much is occupied.
+    fn short(&self, uses: &[DayUse]) -> Vec<(&Day, i64)> {
+        self.days
+            .iter()
+            .enumerate()
+            .filter(|(_, day)| day.wanted > 0)
+            .map(|(index, day)| {
+                let used = uses.iter().find(|used| used.day == index);
+                (day, used.map_or(0, |used| used.busy))
+            })
+            .filter(|(day, busy)| *busy < day.wanted)
+            .collect()
+    }
+
+    fn shortfall(&self, uses: &[DayUse]) -> i64 {
+        self.short(uses)
+            .iter()
+            .map(|(day, busy)| day.wanted - busy)
+            .sum()
+    }
+
+    /// How far `stretches` are from holding every limit, in units to be added. A unit that closes a
+    /// hole on a day that is short as well counts for both, so filling a day from its edge is worth
+    /// more than beginning a hole. The stretches need not be sorted.
     pub(crate) fn missing(&self, stretches: &mut [Stretch]) -> i64 {
         stretches.sort_unstable();
-        self.uses(stretches)
+        let uses = self.uses(stretches);
+        let holes: i64 = uses
             .iter()
             .map(|used| match self.max_idle {
                 _ if used.late == 0 => self.excess_idle(used),
@@ -158,7 +198,8 @@ impl DayLimits {
                 Some(limit) => (used.late + used.idle - limit).max(1),
                 None => 1,
             })
-            .sum()
+            .sum();
+        holes + self.shortfall(&uses)
     }
 }
 
@@ -250,6 +291,17 @@ fn units(count: i64) -> String {
 pub(crate) enum DayBound {
     MaximumIdle,
     LatestStart,
+    MinimumLoad,
+}
+
+impl DayBound {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::MaximumIdle => "MaximumDailyIdle",
+            Self::LatestStart => "LatestDailyStart",
+            Self::MinimumLoad => "MinimumDailyLoad",
+        }
+    }
 }
 
 /// Whether `domain` has a value in `[from, to)`.
@@ -267,7 +319,7 @@ fn reaches(domain: &Domain, from: i64, to: i64) -> bool {
     }
 }
 
-/// One of the two limits of a [`DayBounds`], over all days of the horizon: the open tasks can fill a
+/// One of the limits of a [`DayBounds`], over all days of the horizon: the open tasks can fill a
 /// hole on one day or on another, but not on both.
 #[derive(Debug)]
 pub(crate) struct DayBoundsRule {
@@ -320,16 +372,14 @@ impl DayBoundsRule {
                     uses.iter().map(|used| used.late).sum()
                 }
             }
+            DayBound::MinimumLoad => (self.limits.shortfall(&uses) - occupied.open).max(0),
         }
     }
 }
 
 impl Constraint for DayBoundsRule {
     fn name(&self) -> &str {
-        match self.bound {
-            DayBound::MaximumIdle => "MaximumDailyIdle",
-            DayBound::LatestStart => "LatestDailyStart",
-        }
+        self.bound.name()
     }
 
     fn scope(&self) -> &[VariableId] {
@@ -359,33 +409,40 @@ impl Constraint for DayBoundsRule {
             .filter(|task| placed(task, assignment) == Some(None))
             .filter_map(|task| Some((domains.get(&task.start)?, task.duration.max(1))))
             .collect();
-        self.limits
-            .uses(&occupied(&self.tasks, assignment).stretches)
-            .iter()
-            .all(|used| {
-                let day = &self.limits.days[used.day];
-                match self.bound {
-                    DayBound::MaximumIdle => {
-                        let excess = self.limits.excess_idle(used);
-                        let within: i64 = open
-                            .iter()
-                            .filter(|(domain, units)| {
-                                excess > 0 && reaches(domain, used.first - units + 1, used.last)
-                            })
-                            .map(|(_, units)| units)
-                            .sum();
-                        excess <= within
-                    }
-                    DayBound::LatestStart => {
-                        used.late == 0
-                            || day.deadline.is_some_and(|deadline| {
-                                open.iter().any(|(domain, units)| {
-                                    reaches(domain, day.start - units + 1, deadline + 1)
-                                })
-                            })
-                    }
+        let within = |from: i64, to: i64| -> i64 {
+            open.iter()
+                .filter(|(domain, units)| reaches(domain, from - units + 1, to))
+                .map(|(_, units)| units)
+                .sum()
+        };
+        let uses = self
+            .limits
+            .uses(&occupied(&self.tasks, assignment).stretches);
+        if self.bound == DayBound::MinimumLoad {
+            return self
+                .limits
+                .short(&uses)
+                .iter()
+                .all(|(day, busy)| day.wanted - busy <= within(day.start, day.end));
+        }
+        uses.iter().all(|used| {
+            let day = &self.limits.days[used.day];
+            match self.bound {
+                DayBound::MaximumIdle => {
+                    let excess = self.limits.excess_idle(used);
+                    excess == 0 || excess <= within(used.first, used.last)
                 }
-            })
+                DayBound::LatestStart => {
+                    used.late == 0
+                        || day.deadline.is_some_and(|deadline| {
+                            open.iter().any(|(domain, units)| {
+                                reaches(domain, day.start - units + 1, deadline + 1)
+                            })
+                        })
+                }
+                DayBound::MinimumLoad => true,
+            }
+        })
     }
 
     /// Names what lies on the days that break the limit, and nothing on the others.
@@ -396,14 +453,53 @@ impl Constraint for DayBoundsRule {
         let uses = self
             .limits
             .uses(&occupied(&self.tasks, assignment).stretches);
-        let broken: Vec<(&Day, &DayUse)> = uses
-            .iter()
-            .filter(|used| match self.bound {
-                DayBound::MaximumIdle => self.limits.excess_idle(used) > 0,
-                DayBound::LatestStart => used.late > 0,
-            })
-            .map(|used| (&self.limits.days[used.day], used))
-            .collect();
+        let broken: Vec<(&Day, String)> = match self.bound {
+            DayBound::MaximumIdle => uses
+                .iter()
+                .filter(|used| self.limits.excess_idle(used) > 0)
+                .map(|used| {
+                    let day = &self.limits.days[used.day];
+                    let message = format!(
+                        "{} free between activities in [{}, {}), at most {} allowed",
+                        units(used.idle),
+                        day.start,
+                        day.end,
+                        self.limits.max_idle.unwrap_or(0)
+                    );
+                    (day, message)
+                })
+                .collect(),
+            DayBound::LatestStart => uses
+                .iter()
+                .filter(|used| used.late > 0)
+                .map(|used| {
+                    let day = &self.limits.days[used.day];
+                    let message = format!(
+                        "first activity in [{}, {}) starts at {}, at the latest {} allowed",
+                        day.start,
+                        day.end,
+                        used.first,
+                        day.deadline.unwrap_or(day.start)
+                    );
+                    (day, message)
+                })
+                .collect(),
+            DayBound::MinimumLoad => self
+                .limits
+                .short(&uses)
+                .into_iter()
+                .map(|(day, busy)| {
+                    let message = format!(
+                        "{} occupied in [{}, {}), at least {} required",
+                        units(busy),
+                        day.start,
+                        day.end,
+                        day.wanted
+                    );
+                    (day, message)
+                })
+                .collect(),
+        };
         let involved = self
             .tasks
             .iter()
@@ -418,33 +514,11 @@ impl Constraint for DayBoundsRule {
             })
             .flat_map(|task| std::iter::once(task.start).chain(task.presence))
             .collect();
-        let message = broken
-            .iter()
-            .map(|(day, used)| match self.bound {
-                DayBound::MaximumIdle => format!(
-                    "{} free between activities in [{}, {}), at most {} allowed",
-                    units(used.idle),
-                    day.start,
-                    day.end,
-                    self.limits.max_idle.unwrap_or(0)
-                ),
-                DayBound::LatestStart => format!(
-                    "first activity in [{}, {}) starts at {}, at the latest {} allowed",
-                    day.start,
-                    day.end,
-                    used.first,
-                    day.deadline.unwrap_or(day.start)
-                ),
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
+        let messages: Vec<String> = broken.into_iter().map(|(_, message)| message).collect();
         Some(Explanation {
-            constraint_name: match self.bound {
-                DayBound::MaximumIdle => "MaximumDailyIdle",
-                DayBound::LatestStart => "LatestDailyStart",
-            },
+            constraint_name: self.bound.name(),
             involved,
-            message,
+            message: messages.join("; "),
         })
     }
 
@@ -896,7 +970,9 @@ mod tests {
                 .with_latest_start(offset)
                 .with_pause(TimeWindow::new(pause, pause + 1 + rng.below(2)));
             let blocked = TimeWindow::new(blocked, blocked + 1);
-            let limits = Arc::new(DayLimits::new(&ranges(), &bounds, &[blocked]));
+            let least = rng.below(4);
+            let bounds = bounds.with_minimum_load(least as u64);
+            let limits = Arc::new(DayLimits::new(&ranges(), (0, 8), &bounds, &[blocked]));
             let closed = |unit: i64| {
                 [bounds.pauses()[0], blocked]
                     .iter()
@@ -922,6 +998,18 @@ mod tests {
                             .filter(|&unit| !busy[unit as usize] && !closed(unit))
                             .count() as i64;
                         (free - limit).max(0) as u32
+                    })
+                    .sum()
+            });
+            seen = (seen.0 + result.0, seen.1 + result.1);
+            let short = DayBoundsRule::new(DayBound::MinimumLoad, limits.clone(), tasks.clone());
+            let result = agrees(&short, &mut rng, |assignment| {
+                let busy = busy(&tasks, assignment);
+                DAYS.iter()
+                    .map(|&(start, end)| {
+                        let open = (start..end).filter(|&unit| !closed(unit)).count() as i64;
+                        let used = (start..end).filter(|&unit| busy[unit as usize]).count() as i64;
+                        (least.min(open) - used).max(0) as u32
                     })
                     .sum()
             });

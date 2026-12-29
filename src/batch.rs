@@ -1245,6 +1245,19 @@ fn build_problem_internal(
         }
     }
 
+    let concrete_days = concrete_bucket_ranges(problem, &expanded_activities);
+    let horizon = (
+        expanded_activities
+            .iter()
+            .map(|activity| activity.allowed_window().start)
+            .min()
+            .unwrap_or(0),
+        expanded_activities
+            .iter()
+            .map(|activity| activity.allowed_window().end)
+            .max()
+            .unwrap_or(0),
+    );
     let mut hole_rules: HashMap<ConstraintId, HoleRule> = HashMap::new();
     for participant in &problem.participants {
         let entity = EntityRef::Participant(participant.id());
@@ -1254,13 +1267,15 @@ fn build_problem_internal(
                 continue;
             }
             let limits = Arc::new(DayLimits::new(
-                &day_ranges,
+                &concrete_days,
+                horizon,
                 bounds,
                 participant.blocked_windows(),
             ));
             let idle = bounds.maximum_idle().map(|_| DayBound::MaximumIdle);
             let late = bounds.latest_start().map(|_| DayBound::LatestStart);
-            for bound in idle.into_iter().chain(late) {
+            let short = bounds.minimum_load().map(|_| DayBound::MinimumLoad);
+            for bound in idle.into_iter().chain(late).chain(short) {
                 let constraint = Arc::new(DayBoundsRule::new(bound, limits.clone(), tasks.clone()));
                 match bounds.penalty() {
                     None => {

@@ -35,6 +35,8 @@ struct Shape {
     /// most twice a day, courses of two have a day in between, and some clients are escorted by
     /// somebody who comes only while they are there.
     courses: bool,
+    /// Whether every day of a client asks for as much as its shortest day in the known plan has.
+    filled: bool,
     seed: u64,
 }
 
@@ -240,9 +242,23 @@ fn drawn(shape: Shape) -> Drawn {
     }
 
     let bounds = DayBounds::new().with_maximum_idle(0).with_latest_start(1);
+    let shortest = |client: u64| {
+        let on = |day: i64| {
+            let units = plan
+                .iter()
+                .filter(|&&(other, unit, _)| other == client && unit / shape.units == day);
+            units.count() as u64
+        };
+        (0..DAYS).map(on).min().unwrap_or(0)
+    };
     let clients = (0..shape.clients).map(|client| {
+        let bounds = if shape.filled {
+            bounds.clone().with_minimum_load(shortest(client))
+        } else {
+            bounds.clone()
+        };
         Participant::new(ParticipantId(1 + client), format!("client {client}"))
-            .with_day_bounds(bounds.clone())
+            .with_day_bounds(bounds)
     });
     let staff = (0..shape.staff as u64)
         .map(|staff| Participant::new(ParticipantId(1000 + staff), format!("staff {staff}")));
@@ -368,6 +384,7 @@ const SMALL: Shape = Shape {
     staff_load: 26,
     ties: 4,
     courses: false,
+    filled: false,
     seed: 1,
 };
 
@@ -380,6 +397,7 @@ const LARGE: Shape = Shape {
     staff_load: 26,
     ties: 8,
     courses: false,
+    filled: false,
     seed: 1,
 };
 
@@ -411,6 +429,32 @@ fn courses_without_holes_over_many_draws() {
     let failed: Vec<u64> = (1..=10)
         .filter(|&seed| {
             std::panic::catch_unwind(|| solved(shape(seed), Duration::from_secs(10))).is_err()
+        })
+        .collect();
+    assert!(failed.is_empty(), "no plan for {failed:?}");
+}
+
+/// Half-empty weeks: without the minimum load whole days would stay free.
+const FILLED: Shape = Shape {
+    occupied: (19, 23),
+    staff_load: 20,
+    courses: true,
+    filled: true,
+    ..SMALL
+};
+
+#[test]
+fn no_day_stays_short_for_eight_clients() {
+    solved(FILLED, Duration::from_secs(10));
+}
+
+#[test]
+#[ignore = "measures: several instances one after the other"]
+fn no_day_stays_short_over_many_draws() {
+    let failed: Vec<u64> = (1..=10)
+        .filter(|&seed| {
+            std::panic::catch_unwind(|| solved(Shape { seed, ..FILLED }, Duration::from_secs(10)))
+                .is_err()
         })
         .collect();
     assert!(failed.is_empty(), "no plan for {failed:?}");

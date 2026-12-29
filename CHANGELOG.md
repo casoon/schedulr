@@ -19,6 +19,9 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 - **Day rules:** `with_no_adjacent_days` keeps at least one day between the activities of a set.
   Details:
   [groups of activities](https://casoon.github.io/schedulr/docs/guides/day-rules/#groups-of-activities-per-bucket).
+- **Day rules:** `DayBounds::with_minimum_load` asks for a number of occupied units on every open day,
+  also on one that would otherwise stay free. Details:
+  [days without holes](https://casoon.github.io/schedulr/docs/guides/day-rules/#days-without-holes).
 - **Model:** `Activity::with_presence_of` keeps an activity inside time in which a participant is
   occupied by others. Details:
   [activities](https://casoon.github.io/schedulr/docs/guides/modeling/#activities).

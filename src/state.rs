@@ -49,7 +49,7 @@ impl SchedulingState {
                 .collect(),
             participants: participants
                 .into_iter()
-                .map(|participant| (participant.id(), participant))
+                .map(|participant| (participant.id(), participant.without_minimum_load()))
                 .collect(),
             resource_pools: resource_pools
                 .into_iter()

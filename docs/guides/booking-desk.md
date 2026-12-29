@@ -74,7 +74,8 @@ Rules that belong to a participant or an activity hold here as well, and block:
 - [`DayBounds`](../day-rules/#days-without-holes) of the participants. The state has no calendar, so
   its whole horizon is one day: mark the nights as pauses. Every booking is judged as it comes, so with
   a hard limit the second booking of a day has to be near the first one already. The latest start has
-  no meaning here, because there is no day to measure it from.
+  no meaning here, because there is no day to measure it from, and a minimum load is not asked for,
+  because a day is filled one booking after the other.
 - `ProposedActivity::with_presence_of(id)` keeps a booking inside time in which that participant is
   occupied. Moving the participant's own booking away from under it is refused as well; cancelling is
   not checked.

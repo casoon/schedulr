@@ -49,6 +49,7 @@ let problem = SchedulingProblem::new(resources, participants, activities)
 | `MinimumBreak` | The same, where the entity was chosen for at least one of the activities |
 | `MinimumDailyLoad`, `MaximumDailySpan`, `MinimumGapBetweenBuckets`, `FreeRunWithin`, `MaximumOccupancyAtOffsets` | A `DayRule` of the matching `DayRuleKind` is violated |
 | `MaximumDailyIdle` | A day of a participant has more free units between activities than its `DayBounds` allow; `involved` are the activities of the days concerned |
+| `MinimumDailyLoad` of a participant with `DayBounds::with_minimum_load` | A day has fewer occupied units than asked for; `involved` are the activities of the days concerned, none if those days are empty |
 | `LatestDailyStart` | The first activity of a day starts later than the participant's `DayBounds` allow; `involved` as above |
 | `AdjacentBuckets` | Activities of a `with_no_adjacent_days` set start in consecutive bucket windows; `involved` are those in the windows concerned |
 | `OutsidePresence` | An activity lies outside the time the participant of its `with_presence_of` is occupied; `entity` and `involved` are that activity |
@@ -62,7 +63,7 @@ A rule about a participant or a set of activities covers the whole horizon. `eva
 activity of that participant, also for one on another day; `involved` tells which activities the
 conflict is about.
 
-In a partial plan, `MaximumDailyIdle`, `LatestDailyStart` and `OutsidePresence` are reported only once
+In a partial plan, `MaximumDailyIdle`, `LatestDailyStart`, `MinimumDailyLoad` of `DayBounds` and `OutsidePresence` are reported only once
 the activities without a place could no longer close the holes.
 
 Only hard rules raise conflicts. A rule made soft with `.soft(...)`, a `ConsecutiveRunLimit`
