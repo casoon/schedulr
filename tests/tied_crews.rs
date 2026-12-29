@@ -1,5 +1,5 @@
-//! A timetable with parallel groups, built from a known solution: ten periods a week in every
-//! block of four classes run as four activities at the same time, and every class keeps one of two
+//! A weekly plan with parallel crews, built from a known solution: ten periods a week in every
+//! block of four crews run as four activities at the same time, and every crew keeps one of two
 //! midday periods free. A search that moves the four activities one by one tears them apart; they
 //! have to be placed, and pushed on, as one.
 
@@ -13,8 +13,8 @@ use std::time::Duration;
 const DAYS: i64 = 5;
 const PERIODS: i64 = 8;
 const BLOCKS: u64 = 6;
-const CLASSES: u64 = 4;
-const TEACHERS: u64 = 26;
+const CREWS: u64 = 4;
+const LEADERS: u64 = 26;
 const TIED_PER_BLOCK: usize = 10;
 
 /// A small deterministic generator, so that the instance is the same in every run.
@@ -39,9 +39,9 @@ impl Lcg {
 
 fn problem() -> SchedulingProblem {
     let mut rng = Lcg(7);
-    let class_id = |block: u64, class: u64| ParticipantId(1 + block * CLASSES + class);
-    // Per block the periods with lessons: each day without one midday period and one more.
-    let mut lessons: Vec<Vec<i64>> = Vec::new();
+    let crew_id = |block: u64, crew: u64| ParticipantId(1 + block * CREWS + crew);
+    // Per block the occupied periods: each day without one midday period and one more.
+    let mut occupied: Vec<Vec<i64>> = Vec::new();
     for _ in 0..BLOCKS {
         let mut slots = Vec::new();
         for day in 0..DAYS {
@@ -51,33 +51,33 @@ fn problem() -> SchedulingProblem {
             slots.extend(others.into_iter().map(|period| day * PERIODS + period));
         }
         rng.shuffle(&mut slots);
-        lessons.push(slots);
+        occupied.push(slots);
     }
-    // Who teaches is drawn per period without repetition, so the drawn timetable is a solution.
+    // Who leads is drawn per period without repetition, so the drawn plan is a solution.
     let mut free: Vec<Vec<u64>> = (0..DAYS * PERIODS)
         .map(|_| {
-            let mut teachers: Vec<u64> = (0..TEACHERS).collect();
-            rng.shuffle(&mut teachers);
-            teachers
+            let mut leaders: Vec<u64> = (0..LEADERS).collect();
+            rng.shuffle(&mut leaders);
+            leaders
         })
         .collect();
     let mut activities = Vec::new();
     let mut relations = Vec::new();
-    for (block, slots) in (0..BLOCKS).zip(&lessons) {
+    for (block, slots) in (0..BLOCKS).zip(&occupied) {
         for (index, &slot) in slots.iter().enumerate() {
             let first = ActivityId(activities.len() as u64 + 1);
-            for class in 0..CLASSES {
+            for crew in 0..CREWS {
                 let id = ActivityId(activities.len() as u64 + 1);
-                let teacher = free[slot as usize].pop().expect("enough teachers");
+                let leader = free[slot as usize].pop().expect("enough leaders");
                 activities.push(
                     Activity::new(
                         id,
-                        format!("b{block}c{class}l{index}"),
+                        format!("b{block}c{crew}l{index}"),
                         TimeWindow::new(0, DAYS * PERIODS),
                         1,
                     )
-                    .with_participant(class_id(block, class))
-                    .with_participant(ParticipantId(1000 + teacher)),
+                    .with_participant(crew_id(block, crew))
+                    .with_participant(ParticipantId(1000 + leader)),
                 );
                 if index < TIED_PER_BLOCK && id != first {
                     relations.push(ActivityRelationConstraint::new(
@@ -89,13 +89,13 @@ fn problem() -> SchedulingProblem {
             }
         }
     }
-    let classes: Vec<ParticipantId> = (0..BLOCKS)
-        .flat_map(|block| (0..CLASSES).map(move |class| class_id(block, class)))
+    let crews: Vec<ParticipantId> = (0..BLOCKS)
+        .flat_map(|block| (0..CREWS).map(move |crew| crew_id(block, crew)))
         .collect();
-    let participants = classes
+    let participants = crews
         .iter()
         .copied()
-        .chain((0..TEACHERS).map(|teacher| ParticipantId(1000 + teacher)))
+        .chain((0..LEADERS).map(|leader| ParticipantId(1000 + leader)))
         .map(|id| Participant::new(id, format!("p{}", id.0)))
         .collect();
     let template = (0..DAYS).fold(ScheduleTemplate::new(DAYS * PERIODS), |template, day| {
@@ -110,9 +110,9 @@ fn problem() -> SchedulingProblem {
     let problem = relations
         .into_iter()
         .fold(problem, SchedulingProblem::with_relation);
-    classes.into_iter().fold(problem, |problem, class| {
+    crews.into_iter().fold(problem, |problem, crew| {
         problem.with_day_rule(DayRule::new(
-            EntityRef::Participant(class),
+            EntityRef::Participant(crew),
             DayRuleKind::FreeRunWithin {
                 start_offset: 3,
                 end_offset: 5,
@@ -123,7 +123,7 @@ fn problem() -> SchedulingProblem {
 }
 
 #[test]
-fn a_timetable_with_parallel_groups_and_midday_breaks_is_found() {
+fn a_plan_with_parallel_crews_and_midday_breaks_is_found() {
     let compiled = compile(&problem()).expect("compiles");
     let result = compiled.solve_with(&SolveOptions {
         time_limit: Some(Duration::from_secs(10)),
@@ -135,6 +135,6 @@ fn a_timetable_with_parallel_groups_and_midday_breaks_is_found() {
         .map(|reached| compiled.check(reached).hard_violations.len());
     let solution = result
         .solution
-        .unwrap_or_else(|| panic!("no timetable; conflicts left: {left:?}"));
+        .unwrap_or_else(|| panic!("no solution; conflicts left: {left:?}"));
     assert!(compiled.check(&solution).is_feasible);
 }

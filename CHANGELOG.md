@@ -9,7 +9,7 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
-## [0.15.1] - 2026-12-28
+## [0.15.1] - 2026-12-29
 
 ### Changed
 

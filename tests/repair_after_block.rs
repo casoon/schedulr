@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Five days of six periods.
 const WEEK: i64 = 30;
 const GROUPS: u64 = 8;
-const LESSONS_PER_GROUP: u64 = 24;
+const ACTIVITIES_PER_GROUP: u64 = 24;
 const TEACHERS: u64 = 12;
 
 fn problem(blocked: Option<i64>) -> SchedulingProblem {
@@ -39,7 +39,7 @@ fn problem(blocked: Option<i64>) -> SchedulingProblem {
     );
     let mut activities = Vec::new();
     for group in 1..=GROUPS {
-        for index in 0..LESSONS_PER_GROUP {
+        for index in 0..ACTIVITIES_PER_GROUP {
             let id = ActivityId(group * 100 + index);
             // Two teachers per group share its lessons; neighbouring groups share a teacher, so
             // the groups are coupled the way a real staff couples classes.
@@ -263,7 +263,7 @@ fn a_closed_room_is_left_and_the_rest_stays() {
         // Ten of twenty-four activities per group need a lab: 80 in 90 remaining lab periods.
         let activities = (1..=GROUPS)
             .flat_map(|group| {
-                (0..LESSONS_PER_GROUP).map(move |index| {
+                (0..ACTIVITIES_PER_GROUP).map(move |index| {
                     let activity = Activity::new(
                         ActivityId(group * 100 + index),
                         format!("g{group}l{index}"),
