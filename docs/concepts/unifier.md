@@ -54,6 +54,8 @@ schedulr picks the solver per call:
   `ParallelSolver` for the rest of the budget (`SolveStrategy::ConstructThenOptimize` uses
   `BranchAndBoundSolver` instead).
 - `repair()`: unifier's `LnsSolver`, started from the baseline.
+- Next to `ParallelSolver` and `LnsSolver`, schedulr runs a search of its own. unifier's searches
+  change one variable at a time; this one moves activities tied to each other as one.
 - `SchedulingState` and `evaluate_move`: no solver, only unifier's incremental check of the
   constraints adjacent to the changed variables.
 
