@@ -130,6 +130,7 @@ pub fn matches_bucket_load_pattern(
 | `SoftPenalty` | Makes a hard rule or relation a preference (`.soft(...)`) |
 | `MaximumDailyLoad`, `MinimumBreak`, `MaximumActiveBuckets` | Load, breaks and active days of one entity, see [Day and bucket rules](../../guides/day-rules/) |
 | `DayRule`, `DayRuleKind` | The shape of one entity's day |
+| `DayBounds` | Free time inside a participant's days and how late they may begin, see [Days without holes](../../guides/day-rules/#days-without-holes) |
 | `MaximumBucketStarts`, `MaximumDistinctPerBucket`, `ConsecutiveRunLimit` | Starts, distinct groups and back-to-back runs of activities per bucket |
 | `BucketLoadPattern`, `BucketWindow` | Allowed block shapes of a group of activities, and the buckets they are measured in |
 | `TimePreference`, `IdleBounds` | Preferred times and free-time band of one entity, see [Goals and preferences](../../guides/goals/) |
