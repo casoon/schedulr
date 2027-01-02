@@ -13,12 +13,14 @@
 //! result; whatever it leaves over goes to the repair in `unifier`
 //! (`LocalSearchSolver::repair_from`), and only the result goes through the usual check.
 
-use crate::batch::{InternalCompiled, Slots, common_candidates, load_bucket_ranges};
+use crate::batch::{HoleRule, InternalCompiled, Slots, common_candidates, load_bucket_ranges};
+use crate::day_bounds::{DayLimits, Stretch, uncovered};
 use crate::model::{
     ActivityId, ActivityRelation, Assignment, DayRuleKind, EntityRef, ParticipantId, ResourceId,
     SchedulingProblem, Solution, TimeWindow,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 use unifier::constraint::PropagationResult;
 use unifier::{BucketRange, PropagationEngine, TrailedDomains, VariableId};
@@ -35,6 +37,9 @@ const MAX_HORIZON: i64 = 20_000;
 pub(crate) enum Holder {
     Participant(ParticipantId),
     Resource(ResourceId),
+    /// A part of a participant, see [`crate::DayBounds::with_part`], by its place in
+    /// [`InternalCompiled::parts`]. It only keeps the books on its days: what it attends may overlap.
+    Part(usize),
 }
 
 /// Activities whose starts are rigidly tied together (same start, fixed offset) are placed as
@@ -153,9 +158,27 @@ impl InternalCompiled {
         // closures, breaks and day boundaries.
         let mut allowed: BTreeMap<ActivityId, Vec<i64>> = BTreeMap::new();
         for (&activity, &(start, _)) in &self.variables {
-            let values = domains.get(&start)?.values();
+            let mut values = domains.get(&start)?.values();
             if values.is_empty() {
                 return None;
+            }
+            // On a long horizon the propagation leaves closed starts in the middle of a domain.
+            // They would count as places next to what somebody already has.
+            if !self.hole_rules.is_empty() {
+                let calendar: Vec<_> = self
+                    .graph
+                    .constraints_for_variable(start)
+                    .iter()
+                    .filter_map(|&id| self.graph.get_constraint(id))
+                    .filter(|rule| rule.scope() == [start])
+                    .collect();
+                let open = |&value: &i64| {
+                    let alone = HashMap::from([(start, value)]);
+                    calendar.iter().all(|rule| rule.is_satisfied(&alone))
+                };
+                if values.iter().any(open) {
+                    values.retain(open);
+                }
             }
             allowed.insert(activity, values);
         }
@@ -302,6 +325,27 @@ impl InternalCompiled {
                 }));
         }
 
+        // Whose days may only have so many holes, and which activities need somebody's to have none.
+        let mut days: HashMap<Holder, Vec<Arc<DayLimits>>> = HashMap::new();
+        let mut presences: HashMap<ActivityId, Vec<Holder>> = HashMap::new();
+        for rule in self.hole_rules.values() {
+            match rule {
+                HoleRule::Day(holders, limits) => {
+                    for &holder in holders {
+                        let held = days.entry(holder).or_default();
+                        // Both limits of one `DayBounds` share their days.
+                        if !held.iter().any(|other| Arc::ptr_eq(other, limits)) {
+                            held.push(limits.clone());
+                        }
+                    }
+                }
+                HoleRule::Presence(activity, participant) => presences
+                    .entry(*activity)
+                    .or_default()
+                    .push(Holder::Participant(*participant)),
+            }
+        }
+
         // Per slot the candidates the domains still allow.
         let resources = open_candidates(&self.selected_resources, &domains);
         let participants = open_candidates(&self.selected_participants, &domains);
@@ -334,6 +378,8 @@ impl InternalCompiled {
                 active_limits,
                 buckets,
                 breaks,
+                days,
+                presences,
                 closed,
                 known,
             },
@@ -428,6 +474,13 @@ impl InternalCompiled {
                 .flatten()
                 .map(|&resource| Holder::Resource(resource)),
         );
+        holders.extend(
+            self.parts
+                .iter()
+                .enumerate()
+                .filter(|(_, attended)| attended.contains(&activity))
+                .map(|(index, _)| Holder::Part(index)),
+        );
         holders.sort_unstable();
         holders.dedup();
         holders
@@ -468,6 +521,7 @@ impl Placer<'_> {
                 let unit = &self.units[index];
                 let mut starts = unit.starts.clone();
                 rng.mix(&mut starts);
+                self.without_new_holes(unit, &mut starts, &state);
                 // What does not fit is left out for now, so that it displaces nothing.
                 match starts
                     .iter()
@@ -489,6 +543,7 @@ impl Placer<'_> {
             };
             order.retain(|&index| index != failed);
             order.insert(0, failed);
+            order.sort_by_key(|&index| self.needs_presence(index));
         }
         let (failed, placements) = best.expect("the first attempt always runs");
         (placements.into_iter().collect(), failed)
@@ -529,11 +584,178 @@ impl Placer<'_> {
             let unit = &self.units[index];
             let duration: i64 = unit.members.iter().map(|&(id, _)| self.length(id)).sum();
             (
+                self.needs_presence(index),
                 unit.starts.len(),
                 std::cmp::Reverse(unit.members.len()),
                 std::cmp::Reverse(duration),
             )
         });
+    }
+
+    /// Whether somebody has to be occupied already wherever the unit goes. Such a unit goes last.
+    fn needs_presence(&self, index: usize) -> bool {
+        self.units[index]
+            .members
+            .iter()
+            .any(|(id, _)| self.rules.presences.contains_key(id))
+    }
+
+    /// Whether any rule asks for days without holes.
+    pub(crate) fn minds_holes(&self) -> bool {
+        !self.rules.days.is_empty() || !self.rules.presences.is_empty()
+    }
+
+    /// Keeps the starts that tear no hole into anybody's day, those that close one first.
+    fn without_new_holes(&self, unit: &Unit, starts: &mut Vec<i64>, state: &Attempt) {
+        if !self.minds_holes() {
+            return;
+        }
+        let mut rated: Vec<(i64, i64)> = starts
+            .iter()
+            .map(|&anchor| {
+                let at: Vec<(ActivityId, i64)> = unit
+                    .members
+                    .iter()
+                    .map(|&(id, offset)| (id, anchor + offset))
+                    .collect();
+                let own = at
+                    .iter()
+                    .flat_map(|&(id, start)| {
+                        let end = start + self.length(id);
+                        self.fixed[&id]
+                            .iter()
+                            .map(move |&holder| (holder, start, end))
+                    })
+                    .collect::<Vec<_>>();
+                (self.holes_torn(&own, &at, state), anchor)
+            })
+            .filter(|&(torn, _)| torn <= 0)
+            .collect();
+        rated.sort_by_key(|&(torn, _)| torn);
+        *starts = rated.into_iter().map(|(_, anchor)| anchor).collect();
+    }
+
+    /// How many more units it takes to close every hole with `own` occupied as well than without;
+    /// less than 0 if it closes some. `at` are the activities behind `own` with their starts.
+    fn holes_torn(
+        &self,
+        own: &[(Holder, i64, i64)],
+        at: &[(ActivityId, i64)],
+        state: &Attempt,
+    ) -> i64 {
+        let mut torn = 0;
+        for (index, &(holder, _, _)) in own.iter().enumerate() {
+            let first = own[..index].iter().all(|&(other, _, _)| other != holder);
+            let Some(limits) = self.rules.days.get(&holder).filter(|_| first) else {
+                continue;
+            };
+            let mut before = self.stretches(holder, None, state);
+            let mut after = before.clone();
+            after.extend(
+                own.iter()
+                    .filter(|&&(other, _, _)| other == holder)
+                    .map(|&(_, start, end)| (start, end)),
+            );
+            torn += limits
+                .iter()
+                .map(|limits| limits.missing(&mut after) - limits.missing(&mut before))
+                .sum::<i64>();
+        }
+        for &(activity, start) in at {
+            for &holder in self.rules.presences.get(&activity).into_iter().flatten() {
+                let mut held = self.stretches(holder, None, state);
+                held.sort_unstable();
+                torn += uncovered(start, start + self.length(activity), &held);
+            }
+        }
+        torn
+    }
+
+    /// [`Self::holes_torn`] for a unit with everything chosen.
+    pub(crate) fn holes_torn_by(&self, placements: &Placements, state: &Attempt) -> i64 {
+        if !self.minds_holes() {
+            return 0;
+        }
+        let at: Vec<(ActivityId, i64)> = placements
+            .iter()
+            .map(|(id, placement)| (*id, placement.start))
+            .collect();
+        let own: Vec<(Holder, i64, i64)> = placements
+            .iter()
+            .flat_map(|(id, placement)| {
+                let end = placement.start + self.length(*id);
+                self.holders(*id, placement)
+                    .into_iter()
+                    .map(move |holder| (holder, placement.start, end))
+            })
+            .collect();
+        self.holes_torn(&own, &at, state)
+    }
+
+    /// When `holder` is occupied, by everything but the unit `without`.
+    fn stretches(&self, holder: Holder, without: Option<usize>, state: &Attempt) -> Vec<Stretch> {
+        state
+            .held
+            .get(&holder)
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, id)| without.is_none_or(|unit| self.unit_of[id] != unit))
+            .map(|&(start, end, _)| (start, end))
+            .collect()
+    }
+
+    /// The units that could leave to close the holes `rule` complains about: those whose going tears
+    /// no further one, such as the last of a day, or whoever could go where somebody is missing.
+    pub(crate) fn hole_fillers(&self, rule: &HoleRule, state: &Attempt) -> BTreeSet<usize> {
+        match rule {
+            HoleRule::Day(holders, limits) => holders
+                .iter()
+                .flat_map(|&holder| {
+                    let missing = limits.missing(&mut self.stretches(holder, None, state));
+                    let mut units = self.held_by(holder, state);
+                    units.retain(|&unit| {
+                        let mut rest = self.stretches(holder, Some(unit), state);
+                        missing > 0 && limits.missing(&mut rest) <= missing
+                    });
+                    units
+                })
+                .collect(),
+            HoleRule::Presence(activity, participant) => {
+                let Some(placement) = state.placements.get(activity) else {
+                    return BTreeSet::new();
+                };
+                let (from, to) = (placement.start, placement.start + self.length(*activity));
+                let holder = Holder::Participant(*participant);
+                let covers = |unit: usize| {
+                    let unit = &self.units[unit];
+                    unit.starts.iter().any(|anchor| {
+                        unit.members.iter().any(|&(id, offset)| {
+                            let start = anchor + offset;
+                            self.fixed[&id].contains(&holder)
+                                && start < to
+                                && from < start + self.length(id)
+                                && state
+                                    .occupancy
+                                    .free(holder, 1, start, start + self.length(id))
+                        })
+                    })
+                };
+                self.held_by(holder, state)
+                    .into_iter()
+                    .filter(|&unit| covers(unit))
+                    .collect()
+            }
+        }
+    }
+
+    fn held_by(&self, holder: Holder, state: &Attempt) -> BTreeSet<usize> {
+        state
+            .held
+            .get(&holder)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, id)| self.unit_of[id])
+            .collect()
     }
 
     /// Whether a flexible requirement of `activity` has more than one candidate.
@@ -1115,6 +1337,10 @@ pub(crate) struct Rules<'a> {
     active_limits: HashMap<Holder, usize>,
     pub(crate) buckets: Vec<BucketRange>,
     breaks: HashMap<Holder, Vec<(i64, i64, i64)>>,
+    /// What the holes in the days of a holder are measured by.
+    days: HashMap<Holder, Vec<Arc<DayLimits>>>,
+    /// Who has to be occupied while an activity takes place.
+    presences: HashMap<ActivityId, Vec<Holder>>,
     closed: HashMap<Holder, Closed<'a>>,
     /// What the baseline says about an activity: its choices are tried first.
     pub(crate) known: HashMap<ActivityId, &'a Assignment>,
@@ -1146,6 +1372,7 @@ impl Rules<'_> {
     fn capacity(&self, holder: Holder) -> u32 {
         match holder {
             Holder::Participant(_) => 1,
+            Holder::Part(_) => u32::MAX,
             Holder::Resource(resource) => self.capacities.get(&resource).copied().unwrap_or(1),
         }
     }
@@ -1167,8 +1394,10 @@ fn is_open(closed: &HashMap<Holder, Closed<'_>>, holder: Holder, start: i64, end
 
 /// Whether one of the `own` stretches of `holder` reaches into `[start, end)`.
 fn overlaps(own: &[(Holder, i64, i64)], holder: Holder, start: i64, end: i64) -> bool {
-    own.iter()
-        .any(|&(other, from, to)| other == holder && from < end && start < to)
+    !matches!(holder, Holder::Part(_))
+        && own
+            .iter()
+            .any(|&(other, from, to)| other == holder && from < end && start < to)
 }
 
 /// Per slot the candidates whose presence `domains` still allow.

@@ -83,6 +83,22 @@ Participants are attached in three ways:
 | `with_participant_group(id)` | Every member of the group attends. |
 | `with_participant_requirement(req)` | One participant, chosen by the solver. |
 
+An activity can also depend on somebody who does not attend it. `with_presence_of(id)` keeps it
+entirely inside time in which that participant is occupied by other activities, for example a check-up
+during somebody's shift:
+
+```rust
+use schedulr::{Activity, ActivityId, ParticipantId, TimeWindow};
+
+let checkup = Activity::new(ActivityId(7), "Check-up", TimeWindow::new(0, 48), 1)
+    .with_participant(ParticipantId(2))
+    // Ana is on shift, but not at the check-up.
+    .with_presence_of(ParticipantId(1));
+```
+
+It is a hard rule. Naming a participant who attends the activity makes it impossible to hold, since
+nobody is in two places at once.
+
 When several activities with a chosen participant must agree on the same one — every lesson of a
 course taught by one teacher — tie them together on the problem with a `ParticipantChoiceGroup`:
 

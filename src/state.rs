@@ -49,7 +49,7 @@ impl SchedulingState {
                 .collect(),
             participants: participants
                 .into_iter()
-                .map(|participant| (participant.id(), participant))
+                .map(|participant| (participant.id(), participant.without_minimum_load()))
                 .collect(),
             resource_pools: resource_pools
                 .into_iter()
@@ -97,6 +97,9 @@ impl SchedulingState {
         for requirement in proposal.requirements() {
             proposed_activity = proposed_activity.with_requirement(requirement.clone());
         }
+        for &participant in proposal.presence_of() {
+            proposed_activity = proposed_activity.with_presence_of(participant);
+        }
 
         let mut relevant = BTreeSet::new();
         for requirement in proposal.requirements() {
@@ -106,11 +109,19 @@ impl SchedulingState {
                 }
             }
         }
-        for participant in proposal.participants() {
+        for participant in proposal.participants().iter().chain(proposal.presence_of()) {
             if let Some(activities) = self.activities_by_participant.get(participant) {
                 relevant.extend(activities);
             }
         }
+        // Moving somebody's activity can leave one behind that needs them to be occupied.
+        relevant.extend(self.committed.iter().filter_map(|(id, held)| {
+            held.activity
+                .presence_of()
+                .iter()
+                .any(|needed| proposal.participants().contains(needed))
+                .then_some(id)
+        }));
         if let Some(excluded) = proposal.excluded_activity() {
             relevant.remove(&excluded);
         }
@@ -202,6 +213,9 @@ impl SchedulingState {
         for requirement in proposal.requirements() {
             activity = activity.with_requirement(requirement.clone());
         }
+        for &participant in proposal.presence_of() {
+            activity = activity.with_presence_of(participant);
+        }
         let mut assignment = Assignment::new(activity_id, proposal.window());
         assignment.resources = booked.iter().map(|&(resource, _)| resource).collect();
         assignment.resources.sort_unstable();
@@ -258,6 +272,9 @@ impl SchedulingState {
         }
         for requirement in activity.requirements() {
             proposal = proposal.with_requirement(requirement.clone());
+        }
+        for &participant in activity.presence_of() {
+            proposal = proposal.with_presence_of(participant);
         }
         Some(proposal)
     }
@@ -380,6 +397,9 @@ fn as_booked(committed: &Committed) -> Activity {
     }
     for &(resource, units) in &committed.booked {
         copy = copy.with_requirement(ResourceRequirement::new(resource, units));
+    }
+    for &participant in activity.presence_of() {
+        copy = copy.with_presence_of(participant);
     }
     copy
 }

@@ -5,15 +5,16 @@ use crate::bucket_rules::{
     JointPresenceObjective, JointTask, LoadLimitObjective, Proximity, RoomChangeObjective,
     RoomOptions, RoomTask, Track,
 };
-use crate::construct::Placer;
+use crate::construct::{Holder, Placer};
+use crate::day_bounds::{AdjacentBuckets, DayBound, DayBoundsRule, DayLimits, OutsidePresence};
 use crate::model::{
     AbortReason, Activity, ActivityGoalKind, ActivityId, ActivityRelation, Assignment,
-    CompileError, Conflict, ConflictSeverity, DayRuleKind, EntityRef, GroupMember, IdleBounds,
-    Participant, ParticipantChoiceGroup, ParticipantGroupId, ParticipantId, ParticipantRequirement,
-    ProximityMode, Resource, ResourceId, ResourcePool, ResourceRequirement, SchedulingProblem,
-    Score, ScoreComponent, ScoreLevel, ScoreRule, ScoreRuleKind, SoftGoal, SoftGoalKind,
-    SoftPenalty, Solution, SolutionCheck, SolveResult, SolveStatistics, SolveStatus, TimeWindow,
-    bucket_windows,
+    CompileError, Conflict, ConflictSeverity, DayBounds, DayRuleKind, EntityRef, GroupMember,
+    IdleBounds, Participant, ParticipantChoiceGroup, ParticipantGroupId, ParticipantId,
+    ParticipantRequirement, ProximityMode, Resource, ResourceId, ResourcePool, ResourceRequirement,
+    SchedulingProblem, Score, ScoreComponent, ScoreLevel, ScoreRule, ScoreRuleKind, SoftGoal,
+    SoftGoalKind, SoftPenalty, Solution, SolutionCheck, SolveResult, SolveStatistics, SolveStatus,
+    TimeWindow, bucket_windows,
 };
 use crate::pairwise_distance::PairwiseDistance;
 use crate::unit_search::{Stop, UnitSearch};
@@ -156,6 +157,10 @@ pub(crate) struct InternalCompiled {
     pub(crate) fixed_participants: BTreeMap<ActivityId, Vec<ParticipantId>>,
     selected_capacity_constraints: Vec<(ConstraintId, Arc<SelectedResourceCapacity>)>,
     constraint_entities: HashMap<ConstraintId, EntityRef>,
+    /// The hard rules about holes in somebody's days, for whoever has to close them.
+    pub(crate) hole_rules: HashMap<ConstraintId, HoleRule>,
+    /// What the parts with hard bounds attend; [`Holder::Part`] counts them.
+    pub(crate) parts: Vec<Vec<ActivityId>>,
     /// The constraints that keep a participant from being in two places at once. Only these follow
     /// [`SchedulingProblem::participant_conflict_policy`]: a booking desk may treat two
     /// appointments of the same person colliding as a warning. Every other rule about a person —
@@ -166,6 +171,16 @@ pub(crate) struct InternalCompiled {
     resource_capacities: BTreeMap<ResourceId, u32>,
     resource_names: BTreeMap<ResourceId, String>,
     participant_names: BTreeMap<ParticipantId, String>,
+}
+
+/// A hard rule that a hole in a participant's occupied time breaks.
+#[derive(Debug, Clone)]
+pub(crate) enum HoleRule {
+    /// One limit of a [`crate::DayBounds`], and in whose days it looks for holes: the participant's or
+    /// those of its parts.
+    Day(Vec<Holder>, Arc<DayLimits>),
+    /// The activity needs the participant to be occupied, see [`Activity::with_presence_of`].
+    Presence(ActivityId, ParticipantId),
 }
 
 pub fn compile(problem: &SchedulingProblem) -> Result<CompiledProblem, CompileError> {
@@ -349,8 +364,14 @@ impl CompiledProblem {
         let placing = Instant::now();
         let attempts = placer.plain_attempts(Some(placing + remaining / GREEDY_BUDGET_DIVISOR));
         let mut search = UnitSearch::new(&placer, attempts, UNIT_SEED);
-        search.complete(&Stop {
-            deadline: Some(placing + remaining / UNIT_BUDGET_DIVISOR),
+        // The repair moves one activity at a time and so never closes a hole in a full day.
+        let patience = if self.internal.hole_rules.is_empty() {
+            remaining / UNIT_BUDGET_DIVISOR
+        } else {
+            remaining - remaining / GREEDY_BUDGET_DIVISOR
+        };
+        search.persist(&Stop {
+            deadline: Some(placing + patience),
             cancellation: options.cancellation_token.as_ref(),
         });
         let start = search.into_values();
@@ -1226,6 +1247,110 @@ fn build_problem_internal(
             Some(penalty) => add_penalty(&mut builder, penalty, constraint),
         }
     }
+
+    let concrete_days = concrete_bucket_ranges(problem, &expanded_activities);
+    let horizon = (
+        expanded_activities
+            .iter()
+            .map(|activity| activity.allowed_window().start)
+            .min()
+            .unwrap_or(0),
+        expanded_activities
+            .iter()
+            .map(|activity| activity.allowed_window().end)
+            .max()
+            .unwrap_or(0),
+    );
+    let mut hole_rules: HashMap<ConstraintId, HoleRule> = HashMap::new();
+    let mut parts: Vec<Vec<ActivityId>> = Vec::new();
+    for participant in &problem.participants {
+        let entity = EntityRef::Participant(participant.id());
+        for bounds in participant.day_bounds() {
+            let (by_part, whole) = bounds.clone().split_by_part();
+            let limits = |bounds: &DayBounds| {
+                Arc::new(DayLimits::new(
+                    &concrete_days,
+                    horizon,
+                    bounds,
+                    participant.blocked_windows(),
+                ))
+            };
+            let mut rules: Vec<(DayBoundsRule, HoleRule)> = Vec::new();
+            if let Some(bounds) = by_part {
+                let ids: BTreeSet<ActivityId> = bounds.parts().iter().flatten().copied().collect();
+                let ids: Vec<ActivityId> = ids.into_iter().collect();
+                let tasks_of =
+                    |ids: &[ActivityId]| pattern_tasks_for(&expanded_activities, &variables, ids);
+                let limits = limits(&bounds);
+                let rule = DayBoundsRule::of_parts(
+                    limits.clone(),
+                    tasks_of(&ids),
+                    bounds.parts().iter().map(|ids| tasks_of(ids)).collect(),
+                );
+                let mut holders = Vec::new();
+                if bounds.penalty().is_none() {
+                    for ids in bounds.parts() {
+                        holders.push(Holder::Part(parts.len()));
+                        parts.push(ids.clone());
+                    }
+                }
+                rules.push((rule, HoleRule::Day(holders, limits)));
+            }
+            let tasks = tasks_for(entity);
+            if !tasks.is_empty() {
+                let limits = limits(&whole);
+                let idle = whole.maximum_idle().map(|_| DayBound::MaximumIdle);
+                let late = whole.latest_start().map(|_| DayBound::LatestStart);
+                let short = whole.minimum_load().map(|_| DayBound::MinimumLoad);
+                rules.extend(idle.into_iter().chain(late).chain(short).map(|bound| {
+                    (
+                        DayBoundsRule::new(bound, limits.clone(), tasks.clone()),
+                        HoleRule::Day(vec![Holder::Participant(participant.id())], limits.clone()),
+                    )
+                }));
+            }
+            for (rule, holes) in rules {
+                let constraint = Arc::new(rule);
+                match bounds.penalty() {
+                    None => {
+                        let id = builder.add_constraint(constraint);
+                        constraint_entities.insert(id, entity);
+                        hole_rules.insert(id, holes);
+                    }
+                    Some(penalty) => add_penalty(&mut builder, penalty, constraint),
+                }
+            }
+        }
+    }
+    for activity in &expanded_activities {
+        for &participant in activity.presence_of() {
+            let id = builder.add_constraint(Arc::new(OutsidePresence::new(
+                (
+                    activity.id(),
+                    variables[&activity.id()].0,
+                    duration_as_i64(activity.duration()),
+                ),
+                participant,
+                tasks_for(EntityRef::Participant(participant)),
+            )));
+            constraint_entities.insert(id, EntityRef::Activity(activity.id()));
+            hole_rules.insert(id, HoleRule::Presence(activity.id(), participant));
+        }
+    }
+    for (activities, penalty) in problem.no_adjacent_days() {
+        if activities.len() < 2 {
+            continue;
+        }
+        let starts = activities.iter().map(|id| variables[id].0).collect();
+        let constraint = Arc::new(AdjacentBuckets::new(starts, day_ranges.clone()));
+        match &penalty {
+            None => {
+                builder.add_constraint(constraint);
+            }
+            Some(penalty) => add_penalty(&mut builder, penalty, constraint),
+        }
+    }
+
     for goal in &problem.isolated_block_goals {
         let tasks = tasks_for(goal.entity);
         if tasks.is_empty() {
@@ -1540,6 +1665,8 @@ fn build_problem_internal(
         fixed_participants,
         selected_capacity_constraints,
         constraint_entities,
+        hole_rules,
+        parts,
         participant_collisions,
         participant_conflict_severity: problem.participant_conflict_policy.severity(),
         resource_capacities,
@@ -1579,7 +1706,7 @@ impl InternalCompiled {
                     cancellation: Some(&done),
                 };
                 let mut search = UnitSearch::new(placer, placer.split(start), UNIT_SEED);
-                if search.complete(&stop) {
+                if search.persist(&stop) {
                     search.improve(&stop, incumbent);
                 }
             });
@@ -2010,6 +2137,17 @@ fn validate_input(problem: &SchedulingProblem) -> Vec<String> {
         if !seen_participants.insert(participant.id()) {
             errors.push(format!("duplicate participant id {}", participant.id()));
         }
+        if participant
+            .day_bounds()
+            .iter()
+            .flat_map(DayBounds::pauses)
+            .any(|pause| pause.end < pause.start)
+        {
+            errors.push(format!(
+                "participant {} has a pause that ends before it starts",
+                participant.id()
+            ));
+        }
     }
     for membership in &problem.group_memberships {
         if !group_ids.contains(&membership.group) {
@@ -2127,6 +2265,14 @@ fn validate_input(problem: &SchedulingProblem) -> Vec<String> {
             if !participant_ids.contains(participant) {
                 errors.push(format!(
                     "activity {} references unknown participant {participant}",
+                    activity.id()
+                ));
+            }
+        }
+        for participant in activity.presence_of() {
+            if !participant_ids.contains(participant) {
+                errors.push(format!(
+                    "activity {} requires the presence of unknown participant {participant}",
                     activity.id()
                 ));
             }

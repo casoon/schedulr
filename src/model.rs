@@ -190,6 +190,124 @@ pub struct Participant {
     attributes: BTreeMap<String, String>,
     unavailable_ranges: Vec<(i64, i64)>,
     blocked_windows: Vec<TimeWindow>,
+    day_bounds: Vec<DayBounds>,
+}
+
+/// Bounds on the shape of every day a participant is active in, attached with
+/// [`Participant::with_day_bounds`].
+///
+/// A day is one concrete bucket window (see [`bucket_windows`]), so the same day of two cycles is
+/// two days, and it is active if the participant occupies anything in it. Only
+/// [`Self::with_minimum_load`] speaks about days without any activity as well. Hard unless
+/// [`Self::soft`] turns the bounds into a preference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DayBounds {
+    max_idle: Option<u64>,
+    latest_start: Option<i64>,
+    min_load: Option<u64>,
+    pauses: Vec<TimeWindow>,
+    parts: Vec<Vec<ActivityId>>,
+    penalty: Option<SoftPenalty>,
+}
+
+impl DayBounds {
+    /// Bounds that ask for nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// At most `limit` free units per day between the start of the first and the end of the last
+    /// activity. Time inside a pause ([`Self::with_pause`]) or one of the participant's blocked
+    /// windows is not free.
+    pub fn with_maximum_idle(mut self, limit: u64) -> Self {
+        self.max_idle = Some(limit);
+        self
+    }
+
+    /// The first activity of a day starts at this offset from the start of the bucket window or
+    /// earlier. Where everything up to and including the offset is pause or blocked, the first unit
+    /// after that is the latest start instead.
+    pub fn with_latest_start(mut self, offset: i64) -> Self {
+        self.latest_start = Some(offset);
+        self
+    }
+
+    /// At least `limit` occupied units on every day, also on one that would otherwise stay free —
+    /// where [`DayRuleKind::MinimumLoad`] excuses a day without any activity. A day with less open
+    /// time than `limit` has to be occupied as long as it is open; time inside a pause
+    /// ([`Self::with_pause`]) or one of the participant's blocked windows is not open, so a day
+    /// closed as a whole asks for nothing. Days are those the activities of the problem may use.
+    pub fn with_minimum_load(mut self, limit: u64) -> Self {
+        self.min_load = Some(limit);
+        self
+    }
+
+    /// Adds a window, in absolute time, in which being free is no idle time. An activity may still
+    /// take place in it.
+    pub fn with_pause(mut self, window: TimeWindow) -> Self {
+        self.pauses.push(window);
+        self
+    }
+
+    /// Adds a part of a participant that stands for several and splits up at times, given by the
+    /// activities this part attends. With parts, [`Self::with_maximum_idle`] looks at each of them:
+    /// a unit is free if at least one part is free in it between its own first and last activity of
+    /// the day, and it counts once however many parts that are. The other bounds stay with the
+    /// participant as a whole.
+    ///
+    /// An activity can belong to several parts, and the participant need not take part in it.
+    /// Activities the problem does not have are ignored.
+    pub fn with_part(mut self, activities: impl IntoIterator<Item = ActivityId>) -> Self {
+        self.parts.push(activities.into_iter().collect());
+        self
+    }
+
+    /// Turns the bounds into a preference: every unit they are missed by costs `penalty.weight`.
+    pub fn soft(mut self, penalty: SoftPenalty) -> Self {
+        self.penalty = Some(penalty);
+        self
+    }
+
+    pub const fn maximum_idle(&self) -> Option<u64> {
+        self.max_idle
+    }
+
+    pub const fn latest_start(&self) -> Option<i64> {
+        self.latest_start
+    }
+
+    pub const fn minimum_load(&self) -> Option<u64> {
+        self.min_load
+    }
+
+    pub fn pauses(&self) -> &[TimeWindow] {
+        &self.pauses
+    }
+
+    /// What each part attends, see [`Self::with_part`].
+    pub fn parts(&self) -> &[Vec<ActivityId>] {
+        &self.parts
+    }
+
+    /// `None`: hard bounds.
+    pub const fn penalty(&self) -> Option<&SoftPenalty> {
+        self.penalty.as_ref()
+    }
+
+    /// The bound on the idle time of the parts, if there are any, and what is left for the
+    /// participant as a whole.
+    pub(crate) fn split_by_part(mut self) -> (Option<Self>, Self) {
+        if self.parts.is_empty() || self.max_idle.is_none() {
+            return (None, self);
+        }
+        let by_part = Self {
+            latest_start: None,
+            min_load: None,
+            ..self.clone()
+        };
+        self.max_idle = None;
+        (Some(by_part), self)
+    }
 }
 
 /// Domain-neutral participant group. Memberships are stored separately so groups can overlap.
@@ -266,6 +384,7 @@ impl Participant {
             attributes: BTreeMap::new(),
             unavailable_ranges: Vec::new(),
             blocked_windows: Vec::new(),
+            day_bounds: Vec::new(),
         }
     }
 
@@ -293,6 +412,13 @@ impl Participant {
         self
     }
 
+    /// Bounds the shape of every day this participant is active in. Each call adds a rule of its own,
+    /// so a hard limit and a stricter preference can stand side by side.
+    pub fn with_day_bounds(mut self, bounds: DayBounds) -> Self {
+        self.day_bounds.push(bounds);
+        self
+    }
+
     pub const fn id(&self) -> ParticipantId {
         self.id
     }
@@ -307,6 +433,19 @@ impl Participant {
 
     pub fn blocked_windows(&self) -> &[TimeWindow] {
         &self.blocked_windows
+    }
+
+    pub fn day_bounds(&self) -> &[DayBounds] {
+        &self.day_bounds
+    }
+
+    /// The participant without the rule that asks for occupied time: whoever takes bookings one by
+    /// one starts with empty days.
+    pub(crate) fn without_minimum_load(mut self) -> Self {
+        for bounds in &mut self.day_bounds {
+            bounds.min_load = None;
+        }
+        self
     }
 
     pub fn attributes(&self) -> &BTreeMap<String, String> {
@@ -545,6 +684,17 @@ pub struct Activity {
     participant_groups: Vec<ParticipantGroupId>,
     participant_requirements: Vec<ParticipantRequirement>,
     requirements: Vec<ResourceRequirement>,
+    presence_of: Vec<ParticipantId>,
+    /// The sets of [`SchedulingProblem::with_no_adjacent_days`] this activity belongs to.
+    separations: Vec<Separation>,
+}
+
+/// Membership of one activity in a set that keeps a day between its members. `SchedulingProblem` has
+/// only public fields, so the sets live here instead of in a field of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Separation {
+    set: usize,
+    penalty: Option<SoftPenalty>,
 }
 
 impl Activity {
@@ -563,6 +713,8 @@ impl Activity {
             participant_groups: Vec::new(),
             participant_requirements: Vec::new(),
             requirements: Vec::new(),
+            presence_of: Vec::new(),
+            separations: Vec::new(),
         }
     }
 
@@ -573,6 +725,16 @@ impl Activity {
 
     pub fn with_requirement(mut self, requirement: ResourceRequirement) -> Self {
         self.requirements.push(requirement);
+        self
+    }
+
+    /// The activity lies entirely inside time in which `participant` is occupied by other
+    /// activities, such as a check-up during somebody's shift. A hard rule; it does not make the
+    /// participant attend the activity.
+    pub fn with_presence_of(mut self, participant: ParticipantId) -> Self {
+        if !self.presence_of.contains(&participant) {
+            self.presence_of.push(participant);
+        }
         self
     }
 
@@ -623,6 +785,11 @@ impl Activity {
 
     pub fn requirements(&self) -> &[ResourceRequirement] {
         &self.requirements
+    }
+
+    /// Whose occupied time the activity has to lie in, see [`Self::with_presence_of`].
+    pub fn presence_of(&self) -> &[ParticipantId] {
+        &self.presence_of
     }
 
     /// Whether `window` has this activity's duration and lies inside its allowed window.
@@ -768,6 +935,7 @@ pub struct ProposedActivity {
     window: TimeWindow,
     participants: Vec<ParticipantId>,
     requirements: Vec<ResourceRequirement>,
+    presence_of: Vec<ParticipantId>,
     excluding: Option<ActivityId>,
 }
 
@@ -1884,6 +2052,7 @@ impl ProposedActivity {
             window,
             participants: Vec::new(),
             requirements: Vec::new(),
+            presence_of: Vec::new(),
             excluding: None,
         }
     }
@@ -1895,6 +2064,15 @@ impl ProposedActivity {
 
     pub fn with_requirement(mut self, requirement: ResourceRequirement) -> Self {
         self.requirements.push(requirement);
+        self
+    }
+
+    /// The activity lies entirely inside time in which `participant` is occupied by other
+    /// activities, see [`Activity::with_presence_of`].
+    pub fn with_presence_of(mut self, participant: ParticipantId) -> Self {
+        if !self.presence_of.contains(&participant) {
+            self.presence_of.push(participant);
+        }
         self
     }
 
@@ -1921,6 +2099,10 @@ impl ProposedActivity {
 
     pub fn requirements(&self) -> &[ResourceRequirement] {
         &self.requirements
+    }
+
+    pub fn presence_of(&self) -> &[ParticipantId] {
+        &self.presence_of
     }
 
     pub const fn excluded_activity(&self) -> Option<ActivityId> {
@@ -2114,6 +2296,8 @@ impl SchedulingProblem {
                 participant_groups: template.participant_groups.clone(),
                 participant_requirements: template.participant_requirements.clone(),
                 requirements: template.requirements.clone(),
+                presence_of: template.presence_of.clone(),
+                separations: template.separations.clone(),
             });
             match anchor {
                 None => anchor = Some((i64::from(k), id)),
@@ -2177,6 +2361,49 @@ impl SchedulingProblem {
     pub fn with_day_rule(mut self, rule: DayRule) -> Self {
         self.day_rules.push(rule);
         self
+    }
+
+    /// No two of `activities` start in directly consecutive bucket windows; several in the same one
+    /// are allowed. `None` makes it a hard rule, a penalty a preference.
+    ///
+    /// The last day of a cycle and the first day of the next one are consecutive as well: sets that
+    /// should not see each other are passed in separate calls. Each call adds a rule of its own.
+    /// The activities have to be part of the problem already; other ids are ignored.
+    pub fn with_no_adjacent_days(
+        mut self,
+        activities: &[ActivityId],
+        penalty: Option<SoftPenalty>,
+    ) -> Self {
+        let set = self
+            .activities
+            .iter()
+            .flat_map(|activity| &activity.separations)
+            .map(|separation| separation.set + 1)
+            .max()
+            .unwrap_or(0);
+        for activity in &mut self.activities {
+            if activities.contains(&activity.id) {
+                activity.separations.push(Separation {
+                    set,
+                    penalty: penalty.clone(),
+                });
+            }
+        }
+        self
+    }
+
+    /// The sets added with [`Self::with_no_adjacent_days`], each with its penalty.
+    pub fn no_adjacent_days(&self) -> Vec<(Vec<ActivityId>, Option<SoftPenalty>)> {
+        let mut sets: BTreeMap<usize, (Vec<ActivityId>, Option<SoftPenalty>)> = BTreeMap::new();
+        for activity in &self.activities {
+            for separation in &activity.separations {
+                sets.entry(separation.set)
+                    .or_insert_with(|| (Vec::new(), separation.penalty.clone()))
+                    .0
+                    .push(activity.id);
+            }
+        }
+        sets.into_values().collect()
     }
 
     /// Adds a cap on how many distinct groups of activities start inside one period bucket.
