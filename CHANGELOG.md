@@ -9,6 +9,8 @@ This file starts with 0.14.0; earlier releases are recorded by their git tags.
 
 ## [Unreleased]
 
+## [0.16.0] - 2027-01-02
+
 ### Added
 
 - **Booking desk:** `ProposedActivity::with_presence_of` keeps a booking inside the occupied time of
