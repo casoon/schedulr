@@ -802,7 +802,7 @@ fn days_without_holes_are_planned_by_the_minute() {
     let problem = SchedulingProblem::new(vec![], people, activities)
         .with_calendar(AcademicPeriod { window: horizon }, template);
     let compiled = compile(&problem).unwrap();
-    let result = solve(&compiled);
+    let result = compiled.solve();
     let solution = result.solution.expect("solvable");
     assert!(compiled.check(&solution).is_feasible);
 }
